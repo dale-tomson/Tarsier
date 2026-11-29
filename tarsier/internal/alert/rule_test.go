@@ -2,8 +2,10 @@ package alert
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -592,5 +594,280 @@ func TestRuleCache_AtomicSwapAndConcurrency(t *testing.T) {
 	}
 	if swapCount.Load() < 2 {
 		t.Errorf("expected at least 2 swaps, got %d", swapCount.Load())
+	}
+}
+
+func TestValidateRuleWrite(t *testing.T) {
+	tests := []struct {
+		name        string
+		rule        AlertRule
+		wantErr     bool
+		errContains []string
+	}{
+		{
+			name: "host_cpu_pct threshold 150 fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":150}`,
+			},
+			wantErr:     true,
+			errContains: []string{"host_cpu_pct", "0", "100"},
+		},
+		{
+			name: "host_cpu_pct threshold -1 fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":-1}`,
+			},
+			wantErr:     true,
+			errContains: []string{"host_cpu_pct", "0", "100"},
+		},
+		{
+			name: "host_cpu_pct NaN fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":NaN}`,
+			},
+			wantErr: true,
+		},
+		{
+			name: "host_cpu_pct Inf fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":Inf}`,
+			},
+			wantErr: true,
+		},
+		{
+			name: "host_cpu_pct overflow Inf fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":1e500}`,
+			},
+			wantErr: true,
+		},
+		{
+			name: "host_cpu_pct threshold 0 passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">=","threshold":0}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "host_cpu_pct threshold 50 passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":50}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "host_cpu_pct threshold 100 passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_cpu_pct","operator":"==","threshold":100}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "container_cpu_pct threshold 101 fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"container_cpu_pct","operator":">","threshold":101}`,
+			},
+			wantErr:     true,
+			errContains: []string{"container_cpu_pct", "0", "100"},
+		},
+		{
+			name: "container_mem_pct threshold -5 fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"container_mem_pct","operator":">","threshold":-5}`,
+			},
+			wantErr:     true,
+			errContains: []string{"container_mem_pct", "0", "100"},
+		},
+		{
+			name: "host_mem_used_pct threshold 100.5 fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_mem_used_pct","operator":">","threshold":100.5}`,
+			},
+			wantErr:     true,
+			errContains: []string{"host_mem_used_pct", "0", "100"},
+		},
+		{
+			name: "host_disk_used_pct threshold 85 passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"host_disk_used_pct","operator":">=","threshold":85}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "byte metric mem_used negative fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"mem_used","operator":">","threshold":-1}`,
+			},
+			wantErr:     true,
+			errContains: []string{"mem_used", ">= 0"},
+		},
+		{
+			name: "byte metric disk_used_bytes negative fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"disk_used_bytes","operator":">","threshold":-1024}`,
+			},
+			wantErr:     true,
+			errContains: []string{"disk_used_bytes", ">= 0"},
+		},
+		{
+			name: "rate metric net_rx_bps negative fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"net_rx_bps","operator":">","threshold":-0.5}`,
+			},
+			wantErr:     true,
+			errContains: []string{"net_rx_bps", ">= 0"},
+		},
+		{
+			name: "byte metric mem_used zero passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"mem_used","operator":">=","threshold":0}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "load metric load_1m negative fails",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"load_1m","operator":">","threshold":-0.1}`,
+			},
+			wantErr:     true,
+			errContains: []string{"load_1m", ">= 0"},
+		},
+		{
+			name: "unknown metric negative passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"custom_temperature_c","operator":"<","threshold":-10}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "unknown metric above 100 passes",
+			rule: AlertRule{
+				Kind:          "metric",
+				ConditionJSON: `{"metric":"custom_queue_depth","operator":">","threshold":500}`,
+			},
+			wantErr: false,
+		},
+		{
+			name: "non-metric rule skips threshold validation",
+			rule: AlertRule{
+				Kind:          "log",
+				ConditionJSON: `{"pattern":"error","is_regex":false,"threshold":5,"window_sec":60}`,
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateRuleWrite(tc.rule)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				for _, substr := range tc.errContains {
+					if !strings.Contains(err.Error(), substr) {
+						t.Errorf("expected error %q to contain %q", err.Error(), substr)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+
+	t.Run("non-finite float64 thresholds", func(t *testing.T) {
+		nonFinite := []struct {
+			name      string
+			metric    string
+			threshold float64
+		}{
+			{name: "NaN", metric: "host_cpu_pct", threshold: math.NaN()},
+			{name: "PosInf", metric: "host_cpu_pct", threshold: math.Inf(1)},
+			{name: "NegInf", metric: "host_cpu_pct", threshold: math.Inf(-1)},
+		}
+		for _, tc := range nonFinite {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validateMetricThreshold(tc.metric, tc.threshold)
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.metric) {
+					t.Errorf("expected error %q to mention metric %q", err.Error(), tc.metric)
+				}
+			})
+		}
+	})
+}
+
+func TestRuleCache_Reload_PreservesLegacyOutOfRangeRule(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(context.Background(), tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer dbStore.Close()
+
+	ctx := context.Background()
+	nowSec := time.Now().UTC().Unix()
+
+	// Insert legacy out-of-range rule directly into SQLite bypassing RuleStore write validation.
+	var legacyID int64
+	err = dbStore.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(txCtx, `
+			INSERT INTO alert_rule (
+				name, kind, enabled, severity, target, condition_json,
+				for_sec, cooldown_sec, channels_json, notify_recovery, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			"Legacy Out Of Range CPU", "metric", 1, "warning", "host",
+			`{"metric":"host_cpu_pct","operator":">","threshold":150}`,
+			0, 300, `["discord"]`, 1, nowSec, nowSec,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		legacyID, execErr = res.LastInsertId()
+		return execErr
+	})
+	if err != nil {
+		t.Fatalf("direct insert failed: %v", err)
+	}
+
+	store := NewRuleStore(dbStore.Config)
+	cache := NewRuleCache(store)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload failed: %v", err)
+	}
+
+	snap := cache.Snapshot()
+	if len(snap.All) != 1 || len(snap.MetricRules) != 1 {
+		t.Fatalf("expected 1 legacy metric rule loaded, got All=%d MetricRules=%d", len(snap.All), len(snap.MetricRules))
+	}
+	loaded, ok := snap.ByID[legacyID]
+	if !ok {
+		t.Fatalf("expected legacy rule ID %d in RuleCache snapshot", legacyID)
+	}
+	if loaded.MetricCond == nil || loaded.MetricCond.Threshold != 150 {
+		t.Fatalf("expected threshold 150 preserved, got %+v", loaded.MetricCond)
 	}
 }

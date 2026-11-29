@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -83,7 +84,79 @@ var (
 	validOperators  = map[string]bool{">": true, ">=": true, "<": true, "<=": true, "==": true}
 	validChannels   = map[string]bool{"email": true, "discord": true}
 	validEvents     = map[string]bool{"die": true, "oom": true, "stop": true, "restart": true, "down": true}
+
+	percentageMetrics = map[string]bool{
+		"cpu_pct":       true,
+		"mem_pct":       true,
+		"mem_used_pct":  true,
+		"disk_used_pct": true,
+	}
+	nonNegativeMetrics = map[string]bool{
+		"mem_total":        true,
+		"mem_available":    true,
+		"mem_used":         true,
+		"mem_cached":       true,
+		"mem_limit":        true,
+		"swap_total":       true,
+		"swap_used":        true,
+		"disk_total_bytes": true,
+		"disk_avail_bytes": true,
+		"disk_used_bytes":  true,
+		"disk_read_bps":    true,
+		"disk_write_bps":   true,
+		"blk_read_bps":     true,
+		"blk_write_bps":    true,
+		"net_rx_bps":       true,
+		"net_tx_bps":       true,
+		"load_1m":          true,
+		"load_5m":          true,
+		"load_15m":         true,
+	}
 )
+
+// ValidateRuleWrite enforces write-time threshold bounds on metric alert rules.
+// It is called only from RuleStore.CreateRule and RuleStore.UpdateRule so legacy
+// rules already stored in config.db still compile and load on RuleCache.Reload.
+func ValidateRuleWrite(r AlertRule) error {
+	if strings.ToLower(strings.TrimSpace(r.Kind)) != "metric" {
+		return nil
+	}
+
+	var mc MetricCondition
+	if err := json.Unmarshal([]byte(r.ConditionJSON), &mc); err != nil {
+		return fmt.Errorf("invalid metric condition JSON: %w", err)
+	}
+
+	rawMetric := strings.TrimSpace(mc.Metric)
+	if rawMetric == "" {
+		return errors.New("metric condition: metric name cannot be empty")
+	}
+
+	return validateMetricThreshold(rawMetric, mc.Threshold)
+}
+
+func validateMetricThreshold(rawMetric string, threshold float64) error {
+	if math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		return fmt.Errorf("metric %q threshold must be a finite number", rawMetric)
+	}
+
+	norm := NormalizeMetricName(rawMetric)
+	if percentageMetrics[norm] {
+		if threshold < 0 || threshold > 100 {
+			return fmt.Errorf("metric %q threshold %g out of range: must be between 0 and 100", rawMetric, threshold)
+		}
+		return nil
+	}
+
+	if nonNegativeMetrics[norm] {
+		if threshold < 0 {
+			return fmt.Errorf("metric %q threshold %g out of range: must be >= 0", rawMetric, threshold)
+		}
+		return nil
+	}
+
+	return nil
+}
 
 // CompileRule strictly validates an AlertRule and prepares zero-alloc/pre-compiled matchers.
 func CompileRule(r AlertRule) (*CompiledRule, error) {
