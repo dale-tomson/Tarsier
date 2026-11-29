@@ -141,6 +141,9 @@ func (s *RuleStore) CreateRule(ctx context.Context, r AlertRule) (AlertRule, err
 	if err != nil {
 		return AlertRule{}, err
 	}
+	if err := ValidateRuleWrite(r); err != nil {
+		return AlertRule{}, err
+	}
 
 	channelsBytes, err := json.Marshal(compiled.Channels)
 	if err != nil {
@@ -210,6 +213,9 @@ func (s *RuleStore) UpdateRule(ctx context.Context, r AlertRule) (AlertRule, err
 
 	compiled, err := CompileRule(r)
 	if err != nil {
+		return AlertRule{}, err
+	}
+	if err := ValidateRuleWrite(r); err != nil {
 		return AlertRule{}, err
 	}
 

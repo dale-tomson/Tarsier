@@ -522,3 +522,162 @@ func TestAlertsAPI_HistoryAndTestNotification(t *testing.T) {
 		t.Errorf("expected heartbeat status in system health")
 	}
 }
+
+func TestAlertsAPI_MetricThresholdValidation(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	makePayload := func(name, metric string, threshold float64) []byte {
+		condBytes, err := json.Marshal(alert.MetricCondition{
+			Metric:    metric,
+			Operator:  ">",
+			Threshold: threshold,
+		})
+		if err != nil {
+			t.Fatalf("marshal condition failed: %v", err)
+		}
+		body, err := json.Marshal(alert.AlertRule{
+			Name:          name,
+			Kind:          "metric",
+			Target:        "host",
+			Severity:      "warning",
+			ConditionJSON: string(condBytes),
+			ForSec:        30,
+			CooldownSec:   300,
+			Channels:      []string{"email"},
+			Enabled:       true,
+		})
+		if err != nil {
+			t.Fatalf("marshal rule failed: %v", err)
+		}
+		return body
+	}
+
+	// 1. POST /api/v1/alerts/rules
+	postTests := []struct {
+		name       string
+		ruleName   string
+		threshold  float64
+		wantStatus int
+	}{
+		{name: "POST host_cpu_pct 150 returns 400", ruleName: "CPU 150", threshold: 150, wantStatus: http.StatusBadRequest},
+		{name: "POST host_cpu_pct -5 returns 400", ruleName: "CPU -5", threshold: -5, wantStatus: http.StatusBadRequest},
+		{name: "POST host_cpu_pct 85 returns 201", ruleName: "CPU 85", threshold: 85, wantStatus: http.StatusCreated},
+	}
+
+	var createdID int64
+	for _, tc := range postTests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/rules", bytes.NewReader(makePayload(tc.ruleName, "host_cpu_pct", tc.threshold)))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.router.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusBadRequest {
+				body := rec.Body.String()
+				if !strings.Contains(body, "invalid_rule") || !strings.Contains(body, "host_cpu_pct") {
+					t.Fatalf("expected invalid_rule error mentioning host_cpu_pct, got: %s", body)
+				}
+			}
+			if tc.wantStatus == http.StatusCreated {
+				var created alert.AlertRule
+				if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+					t.Fatalf("failed to decode created rule: %v", err)
+				}
+				createdID = created.ID
+			}
+		})
+	}
+	if createdID <= 0 {
+		t.Fatalf("expected valid created rule ID, got %d", createdID)
+	}
+
+	// 2. PUT /api/v1/alerts/rules/{id}
+	putTests := []struct {
+		name       string
+		threshold  float64
+		wantStatus int
+	}{
+		{name: "PUT host_cpu_pct 150 returns 400", threshold: 150, wantStatus: http.StatusBadRequest},
+		{name: "PUT host_cpu_pct -5 returns 400", threshold: -5, wantStatus: http.StatusBadRequest},
+		{name: "PUT host_cpu_pct 85 returns 200", threshold: 85, wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range putTests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/alerts/rules/%d", createdID), bytes.NewReader(makePayload("CPU 85", "host_cpu_pct", tc.threshold)))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.router.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusBadRequest {
+				body := rec.Body.String()
+				if !strings.Contains(body, "invalid_rule") || !strings.Contains(body, "host_cpu_pct") {
+					t.Fatalf("expected invalid_rule error mentioning host_cpu_pct, got: %s", body)
+				}
+			}
+		})
+	}
+
+	// 3. POST /api/v1/alerts/rules/import
+	importTests := []struct {
+		name       string
+		ruleName   string
+		threshold  float64
+		wantStatus int
+	}{
+		{name: "Import create host_cpu_pct 150 returns 400", ruleName: "Import CPU 150", threshold: 150, wantStatus: http.StatusBadRequest},
+		{name: "Import create host_cpu_pct -5 returns 400", ruleName: "Import CPU -5", threshold: -5, wantStatus: http.StatusBadRequest},
+		{name: "Import upsert host_cpu_pct 150 returns 400", ruleName: "CPU 85", threshold: 150, wantStatus: http.StatusBadRequest},
+		{name: "Import host_cpu_pct 85 returns 200", ruleName: "Import CPU 85", threshold: 85, wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range importTests {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := RulesExportBundle{
+				Version: 1,
+				Rules: []alert.AlertRule{
+					{
+						Name:          tc.ruleName,
+						Kind:          "metric",
+						Enabled:       true,
+						Severity:      "warning",
+						Target:        "host",
+						ConditionJSON: fmt.Sprintf(`{"metric":"host_cpu_pct","operator":">","threshold":%v}`, tc.threshold),
+						ForSec:        30,
+						CooldownSec:   300,
+						Channels:      []string{"email"},
+					},
+				},
+			}
+			body, err := json.Marshal(bundle)
+			if err != nil {
+				t.Fatalf("marshal bundle failed: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/rules/import", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.router.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusBadRequest {
+				respBody := rec.Body.String()
+				if !strings.Contains(respBody, "import_failed") || !strings.Contains(respBody, "host_cpu_pct") {
+					t.Fatalf("expected import_failed error mentioning host_cpu_pct, got: %s", respBody)
+				}
+			}
+		})
+	}
+}
