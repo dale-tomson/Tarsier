@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -164,10 +165,16 @@ func (s *Server) handleLogsQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := 200
+	limit := logs.DefaultTailLimit
 	if limitParam := q.Get("limit"); limitParam != "" {
 		if l, err := strconv.Atoi(limitParam); err == nil {
-			limit = l
+			if l > logs.MaxTailLimit {
+				auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", fmt.Sprintf("limit exceeds maximum of %d", logs.MaxTailLimit))
+				return
+			}
+			if l > 0 {
+				limit = l
+			}
 		}
 	}
 

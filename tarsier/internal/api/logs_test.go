@@ -3,13 +3,16 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/dale-tomson/Tarsier/internal/auth"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -631,5 +634,151 @@ func TestLogsAPI_TimeRangeFiltering(t *testing.T) {
 	// Ordered latest-first: +30s then +20s
 	if res.Entries[0].Line != "log at 30" || res.Entries[1].Line != "log at 20" {
 		t.Errorf("unexpected entries: %+v", res.Entries)
+	}
+}
+
+func TestHandleLogsQuery_LimitAndCursor(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+
+	tmpDir := t.TempDir()
+	tailCache := logs.NewTailCache(10, 1100)
+	engine, err := logs.NewLogQueryEngine(logs.LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: tailCache,
+	})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	srv, store, cookie := setupLogsTestServer(t, engine, tailCache)
+	defer store.Close()
+
+	var sID int64
+	err = store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(txCtx, `
+			INSERT INTO source (kind, name, host_id, first_seen, last_seen)
+			VALUES ('container', 'limit-cursor-test', 1, 1700000000, 1700001000);
+		`)
+		if err != nil {
+			return err
+		}
+		sID, _ = res.LastInsertId()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed source failed: %v", err)
+	}
+
+	for i := 1; i <= 1050; i++ {
+		tailCache.Push(model.LogEntry{
+			Timestamp:       baseTime.Add(time.Duration(i) * time.Millisecond),
+			TimestampSource: model.TimestampSourceLine,
+			SourceID:        fmt.Sprintf("%d", sID),
+			Level:           model.LevelInfo,
+			LevelSource:     model.LevelSourceStructured,
+			Stream:          model.StreamStdout,
+			Message:         []byte(fmt.Sprintf("log line %04d", i)),
+		})
+	}
+
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	client := ts.Client()
+
+	tests := []struct {
+		name        string
+		queryParams string
+		wantStatus  int
+		wantEntries int
+		wantErrCode string
+		wantErrMsg  string
+	}{
+		{
+			name:        "limit exceeds max returns 400",
+			queryParams: "limit=1001",
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_param",
+			wantErrMsg:  fmt.Sprintf("limit exceeds maximum of %d", logs.MaxTailLimit),
+		},
+		{
+			name:        "limit at max returns 200 with 1000 entries",
+			queryParams: "limit=1000",
+			wantStatus:  http.StatusOK,
+			wantEntries: logs.MaxTailLimit,
+		},
+		{
+			name:        "limit zero defaults to 200",
+			queryParams: "limit=0",
+			wantStatus:  http.StatusOK,
+			wantEntries: logs.DefaultTailLimit,
+		},
+		{
+			name:        "negative limit defaults to 200",
+			queryParams: "limit=-5",
+			wantStatus:  http.StatusOK,
+			wantEntries: logs.DefaultTailLimit,
+		},
+		{
+			name:        "non-numeric limit defaults to 200",
+			queryParams: "limit=abc",
+			wantStatus:  http.StatusOK,
+			wantEntries: logs.DefaultTailLimit,
+		},
+		{
+			name:        "bad base64 cursor returns 400",
+			queryParams: "cursor=" + url.QueryEscape("!!!bad!!!"),
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_query",
+		},
+		{
+			name:        "unknown cursor tag returns 400",
+			queryParams: "cursor=" + url.QueryEscape(base64.RawURLEncoding.EncodeToString([]byte("x:1700000000:1"))),
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_query",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqURL := fmt.Sprintf("%s/api/v1/logs?source=%d&%s", ts.URL, sID, tc.queryParams)
+			req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+			if err != nil {
+				t.Fatalf("NewRequest failed: %v", err)
+			}
+			req.AddCookie(cookie)
+
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", reqURL, err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d", tc.wantStatus, resp.StatusCode)
+			}
+
+			if tc.wantStatus != http.StatusOK {
+				var errResp auth.ErrorResponse
+				if err := json.NewDecoder(resp.Body).Decode(&errResp); err != nil {
+					t.Fatalf("decode error response failed: %v", err)
+				}
+				if tc.wantErrCode != "" && errResp.Error.Code != tc.wantErrCode {
+					t.Errorf("expected error code %q, got %q", tc.wantErrCode, errResp.Error.Code)
+				}
+				if tc.wantErrMsg != "" && errResp.Error.Message != tc.wantErrMsg {
+					t.Errorf("expected error message %q, got %q", tc.wantErrMsg, errResp.Error.Message)
+				}
+				return
+			}
+
+			var res LogsQueryResponse
+			if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+				t.Fatalf("decode response failed: %v", err)
+			}
+			if len(res.Entries) != tc.wantEntries {
+				t.Errorf("expected %d entries, got %d", tc.wantEntries, len(res.Entries))
+			}
+		})
 	}
 }
