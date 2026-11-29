@@ -119,6 +119,7 @@ type alertingComponents struct {
 	heartbeatWorker    *alert.HeartbeatWorker
 	containerEvaluator *alert.ContainerEvaluator
 	logEvaluator       *alert.LogEvaluator
+	sourceResolver     *alert.CachedSourceResolver
 }
 
 // bootstrapAlerting initializes rule storage, cache, state machine, evaluators, and dispatcher.
@@ -145,19 +146,7 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 	containerEvaluator := alert.NewContainerEvaluator(ruleCache, stateMachine, nil)
 	go containerEvaluator.Run(ctx)
 
-	sourceResolver := alert.SourceResolverFunc(func(sourceID string) string {
-		var kind, name string
-		err := store.Config.RO.QueryRowContext(ctx,
-			"SELECT kind, name FROM source WHERE id = ? OR name = ? LIMIT 1", sourceID, sourceID).
-			Scan(&kind, &name)
-		if err == nil {
-			if kind == "container" {
-				return "container:" + name
-			}
-			return kind + ":" + name
-		}
-		return sourceID
-	})
+	sourceResolver := alert.NewCachedSourceResolver(ctx, store.Config.RO, alert.DefaultSourceCacheCap)
 
 	logEvaluator := alert.NewLogEvaluator(ruleCache, sourceResolver, stateMachine, nil)
 	go logEvaluator.Run(ctx)
@@ -177,7 +166,24 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 		heartbeatWorker:    heartbeatWorker,
 		containerEvaluator: containerEvaluator,
 		logEvaluator:       logEvaluator,
+		sourceResolver:     sourceResolver,
 	}, nil
+}
+
+// reloadAlertingOnSIGHUP applies reloaded config to alerting subsystems and clears cached source lookups.
+func reloadAlertingOnSIGHUP(alerting *alertingComponents, reloaded *config.Config) {
+	if alerting == nil {
+		return
+	}
+	if alerting.dispatcher != nil && reloaded != nil {
+		alerting.dispatcher.Reload(reloaded.Notifiers)
+	}
+	if alerting.heartbeatWorker != nil && reloaded != nil {
+		_ = alerting.heartbeatWorker.Reload(reloaded.Heartbeat)
+	}
+	if alerting.sourceResolver != nil {
+		alerting.sourceResolver.Reset()
+	}
 }
 
 // collectorHandles bundles collectors and their lifecycle controls.
