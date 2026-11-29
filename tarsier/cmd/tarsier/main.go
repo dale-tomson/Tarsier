@@ -134,12 +134,7 @@ func main() {
 			return
 		}
 		cfg = reloaded
-		if alerting.dispatcher != nil {
-			alerting.dispatcher.Reload(reloaded.Notifiers)
-		}
-		if alerting.heartbeatWorker != nil {
-			_ = alerting.heartbeatWorker.Reload(reloaded.Heartbeat)
-		}
+		reloadAlertingOnSIGHUP(alerting, reloaded)
 		log.Printf("Configuration successfully reloaded")
 	})
 
