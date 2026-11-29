@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -508,5 +509,473 @@ func TestExecutor_PruneExitedContainers(t *testing.T) {
 		if count != 1 {
 			t.Errorf("expected container %s to be kept", keptID)
 		}
+	}
+}
+
+func writeTestIdxRecords(t *testing.T, path string, recordCounts []uint32, trailing []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		t.Fatalf("MkdirAll %s: %v", filepath.Dir(path), err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0640)
+	if err != nil {
+		t.Fatalf("OpenFile %s: %v", path, err)
+	}
+	defer f.Close()
+
+	var rec [logs.IndexRecordSize]byte
+	for i, rc := range recordCounts {
+		logs.MarshalIndexRecord(&rec, logs.BlockMeta{
+			MinTS:         int64(i + 1),
+			MaxTS:         int64(i + 2),
+			FileOffset:    int64(i * 128),
+			CompressedLen: 128,
+			RecordCount:   rc,
+		})
+		if _, err := f.Write(rec[:]); err != nil {
+			t.Fatalf("Write record %d to %s: %v", i, path, err)
+		}
+	}
+	if len(trailing) > 0 {
+		if _, err := f.Write(trailing); err != nil {
+			t.Fatalf("Write trailing bytes to %s: %v", path, err)
+		}
+	}
+}
+
+func legacyCountIdxLines(path string) int64 {
+	idxData, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	numBlocks := len(idxData) / logs.IndexRecordSize
+	for i := 0; i < numBlocks; i++ {
+		recBytes := idxData[i*logs.IndexRecordSize : (i+1)*logs.IndexRecordSize]
+		if meta, err := logs.UnmarshalIndexRecord(recBytes); err == nil {
+			total += int64(meta.RecordCount)
+		}
+	}
+	return total
+}
+
+func TestCountIdxLines_EquivalenceAndEdgeCases(t *testing.T) {
+	largeCounts := make([]uint32, 12005)
+	var largeExpected int64
+	for i := range largeCounts {
+		rc := uint32((i % 97) + 1)
+		largeCounts[i] = rc
+		largeExpected += int64(rc)
+	}
+
+	tests := []struct {
+		name         string
+		createFile   bool
+		recordCounts []uint32
+		trailing     []byte
+		bufSize      int
+		wantLines    int64
+	}{
+		{
+			name:       "empty",
+			createFile: true,
+			bufSize:    idxReadBufferSize,
+			wantLines:  0,
+		},
+		{
+			name:         "exact_N_records",
+			createFile:   true,
+			recordCounts: []uint32{1, 5, 10, 0, 250, 1000, 42},
+			bufSize:      idxReadBufferSize,
+			wantLines:    1308,
+		},
+		{
+			name:         "partial_tail_N_36_plus_17",
+			createFile:   true,
+			recordCounts: []uint32{12, 34, 56, 78, 90},
+			trailing:     []byte("0123456789abcdefg"), // 17 partial bytes
+			bufSize:      idxReadBufferSize,
+			wantLines:    270,
+		},
+		{
+			name:       "missing_file",
+			createFile: false,
+			bufSize:    idxReadBufferSize,
+			wantLines:  0,
+		},
+		{
+			name:         "large_over_10k_records",
+			createFile:   true,
+			recordCounts: largeCounts,
+			bufSize:      idxReadBufferSize,
+			wantLines:    largeExpected,
+		},
+		{
+			name:         "large_with_small_unaligned_buffer_and_partial_tail",
+			createFile:   true,
+			recordCounts: largeCounts,
+			trailing:     []byte("12345678901234567"), // 17 partial bytes
+			bufSize:      100,
+			wantLines:    largeExpected,
+		},
+		{
+			name:         "nil_buffer_fallback",
+			createFile:   true,
+			recordCounts: []uint32{11, 22, 33},
+			bufSize:      0,
+			wantLines:    66,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idxPath := filepath.Join(t.TempDir(), "2026-11-01.idx")
+			if tc.createFile {
+				writeTestIdxRecords(t, idxPath, tc.recordCounts, tc.trailing)
+			}
+
+			var buf []byte
+			if tc.bufSize > 0 {
+				buf = make([]byte, tc.bufSize)
+			}
+
+			got, err := countIdxLines(idxPath, buf)
+			if err != nil {
+				t.Fatalf("countIdxLines returned unexpected error: %v", err)
+			}
+			if got != tc.wantLines {
+				t.Errorf("countIdxLines = %d, want %d", got, tc.wantLines)
+			}
+
+			legacy := legacyCountIdxLines(idxPath)
+			if got != legacy {
+				t.Errorf("countIdxLines (%d) != legacyCountIdxLines (%d)", got, legacy)
+			}
+		})
+	}
+}
+
+func TestDeleteExpiredChunks_MissingAndLargeIdx(t *testing.T) {
+	largeCounts := make([]uint32, 11000)
+	var largeExpected int64
+	for i := range largeCounts {
+		rc := uint32((i % 50) + 1)
+		largeCounts[i] = rc
+		largeExpected += int64(rc)
+	}
+
+	tests := []struct {
+		name string
+		prep func(t *testing.T, logsDir string) ([]ExpiredChunkFile, int64, int64)
+	}{
+		{
+			name: "missing_idx_still_removes_chunk",
+			prep: func(t *testing.T, logsDir string) ([]ExpiredChunkFile, int64, int64) {
+				sourceDir := filepath.Join(logsDir, "1")
+				if err := os.MkdirAll(sourceDir, 0750); err != nil {
+					t.Fatal(err)
+				}
+				chunkPath := filepath.Join(sourceDir, "2026-11-01.chunk")
+				idxPath := filepath.Join(sourceDir, "2026-11-01.idx")
+				chunkData := []byte("compressed-chunk-payload")
+				if err := os.WriteFile(chunkPath, chunkData, 0640); err != nil {
+					t.Fatal(err)
+				}
+				return []ExpiredChunkFile{{
+					SourceID:  1,
+					Date:      "2026-11-01",
+					ChunkPath: chunkPath,
+					IdxPath:   idxPath,
+				}}, 0, int64(len(chunkData))
+			},
+		},
+		{
+			name: "large_idx_over_10k_records",
+			prep: func(t *testing.T, logsDir string) ([]ExpiredChunkFile, int64, int64) {
+				sourceDir := filepath.Join(logsDir, "2")
+				if err := os.MkdirAll(sourceDir, 0750); err != nil {
+					t.Fatal(err)
+				}
+				chunkPath := filepath.Join(sourceDir, "2026-11-01.chunk")
+				idxPath := filepath.Join(sourceDir, "2026-11-01.idx")
+				chunkData := make([]byte, 2048)
+				if err := os.WriteFile(chunkPath, chunkData, 0640); err != nil {
+					t.Fatal(err)
+				}
+				writeTestIdxRecords(t, idxPath, largeCounts, nil)
+				idxInfo, err := os.Stat(idxPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []ExpiredChunkFile{{
+					SourceID:  2,
+					Date:      "2026-11-01",
+					ChunkPath: chunkPath,
+					IdxPath:   idxPath,
+				}}, largeExpected, int64(len(chunkData)) + idxInfo.Size()
+			},
+		},
+		{
+			name: "unreadable_idx_still_removes_chunk_and_idx",
+			prep: func(t *testing.T, logsDir string) ([]ExpiredChunkFile, int64, int64) {
+				if os.Geteuid() == 0 {
+					t.Skip("chmod 0000 remains readable when running as root")
+				}
+				sourceDir := filepath.Join(logsDir, "4")
+				if err := os.MkdirAll(sourceDir, 0750); err != nil {
+					t.Fatal(err)
+				}
+				chunkPath := filepath.Join(sourceDir, "2026-11-01.chunk")
+				idxPath := filepath.Join(sourceDir, "2026-11-01.idx")
+				chunkData := make([]byte, 512)
+				if err := os.WriteFile(chunkPath, chunkData, 0640); err != nil {
+					t.Fatal(err)
+				}
+				writeTestIdxRecords(t, idxPath, []uint32{10, 20}, nil)
+				idxInfo, err := os.Stat(idxPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(idxPath, 0000); err != nil {
+					t.Fatal(err)
+				}
+				return []ExpiredChunkFile{{
+					SourceID:  4,
+					Date:      "2026-11-01",
+					ChunkPath: chunkPath,
+					IdxPath:   idxPath,
+				}}, 0, int64(len(chunkData)) + idxInfo.Size()
+			},
+		},
+		{
+			name: "mixed_batch_missing_and_large_idx",
+			prep: func(t *testing.T, logsDir string) ([]ExpiredChunkFile, int64, int64) {
+				sourceDir := filepath.Join(logsDir, "3")
+				if err := os.MkdirAll(sourceDir, 0750); err != nil {
+					t.Fatal(err)
+				}
+				chunk1 := filepath.Join(sourceDir, "2026-11-01.chunk")
+				idx1 := filepath.Join(sourceDir, "2026-11-01.idx")
+				if err := os.WriteFile(chunk1, make([]byte, 512), 0640); err != nil {
+					t.Fatal(err)
+				}
+
+				chunk2 := filepath.Join(sourceDir, "2026-11-02.chunk")
+				idx2 := filepath.Join(sourceDir, "2026-11-02.idx")
+				if err := os.WriteFile(chunk2, make([]byte, 1024), 0640); err != nil {
+					t.Fatal(err)
+				}
+				writeTestIdxRecords(t, idx2, largeCounts, []byte("partialtail"))
+				idx2Info, err := os.Stat(idx2)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return []ExpiredChunkFile{
+					{SourceID: 3, Date: "2026-11-01", ChunkPath: chunk1, IdxPath: idx1},
+					{SourceID: 3, Date: "2026-11-02", ChunkPath: chunk2, IdxPath: idx2},
+				}, largeExpected, 512 + 1024 + idx2Info.Size()
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			logsDir := filepath.Join(dataDir, "logs")
+			chunks, wantLines, wantBytes := tc.prep(t, logsDir)
+
+			executor := NewRetentionExecutor(dataDir, nil, nil, 5000, 10*time.Millisecond)
+			gotLines, gotBytes, err := executor.DeleteExpiredChunks(chunks)
+			if err != nil {
+				t.Fatalf("DeleteExpiredChunks returned unexpected error: %v", err)
+			}
+			if gotLines != wantLines {
+				t.Errorf("deletedLines = %d, want %d", gotLines, wantLines)
+			}
+			if gotBytes != wantBytes {
+				t.Errorf("bytesReclaimed = %d, want %d", gotBytes, wantBytes)
+			}
+
+			for _, ch := range chunks {
+				if _, err := os.Stat(ch.ChunkPath); !os.IsNotExist(err) {
+					t.Errorf("expected chunk %s to be deleted", ch.ChunkPath)
+				}
+				if _, err := os.Stat(ch.IdxPath); !os.IsNotExist(err) {
+					t.Errorf("expected idx %s to be deleted", ch.IdxPath)
+				}
+			}
+		})
+	}
+}
+
+func TestEnforceLogsSizeCap_CountsOnlyEvictedIdx(t *testing.T) {
+	const todayUTC = "2026-11-15"
+
+	type fileSpec struct {
+		sourceID     int64
+		date         string
+		chunkBytes   int
+		recordCounts []uint32
+		fifoIdx      bool
+		expectKept   bool
+	}
+
+	tests := []struct {
+		name             string
+		files            []fileSpec
+		logsMaxSize      int64
+		wantDeletedFiles int
+		wantDeletedLines int64
+	}{
+		{
+			name: "evicts_oldest_only_and_ignores_kept_idx_lines",
+			files: []fileSpec{
+				{sourceID: 1, date: "2026-11-01", chunkBytes: 1000, recordCounts: []uint32{10, 15}, expectKept: false},
+				{sourceID: 1, date: "2026-11-02", chunkBytes: 1000, recordCounts: []uint32{200, 300}, expectKept: true},
+				{sourceID: 1, date: todayUTC, chunkBytes: 1000, recordCounts: []uint32{400, 500}, expectKept: true},
+			},
+			// Total: (1000+72)*3 = 3216. Cap 3000 -> target 2700.
+			// Evicting 2026-11-01 leaves 2144 <= 2700, so 2026-11-02 and today are kept.
+			logsMaxSize:      3000,
+			wantDeletedFiles: 1,
+			wantDeletedLines: 25,
+		},
+		{
+			name: "kept_idx_size_counted_via_stat_not_opened",
+			files: []fileSpec{
+				{sourceID: 1, date: "2026-11-01", chunkBytes: 2000, recordCounts: []uint32{7, 10}, expectKept: false},
+				{sourceID: 1, date: todayUTC, chunkBytes: 2000, fifoIdx: true, expectKept: true},
+			},
+			// Total: 2072 + 2000 = 4072. Cap 3500 -> target 3150.
+			// Evicting 2026-11-01 leaves 2000 <= 3150; today's FIFO .idx is never opened.
+			logsMaxSize:      3500,
+			wantDeletedFiles: 1,
+			wantDeletedLines: 17,
+		},
+		{
+			name: "large_kept_idx_stat_triggers_eviction_of_older_without_reading_kept",
+			files: []fileSpec{
+				{sourceID: 1, date: "2026-11-01", chunkBytes: 200, recordCounts: []uint32{4, 8}, expectKept: false},
+				{sourceID: 1, date: todayUTC, chunkBytes: 200, recordCounts: make([]uint32, 12000), expectKept: true},
+			},
+			// 2026-11-01 = 272 bytes; today = 200 + 432000 = 432200 bytes; total = 432472.
+			// Cap 432300: evicting 2026-11-01 leaves 432200 <= 432300, stopping at today guard.
+			logsMaxSize:      432300,
+			wantDeletedFiles: 1,
+			wantDeletedLines: 12,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			logsDir := filepath.Join(dataDir, "logs")
+
+			var wantReclaimed int64
+			var fifoPaths []string
+			type createdPair struct {
+				chunkPath  string
+				idxPath    string
+				expectKept bool
+			}
+			var created []createdPair
+
+			for _, f := range tc.files {
+				sourceDir := filepath.Join(logsDir, fmt.Sprintf("%d", f.sourceID))
+				if err := os.MkdirAll(sourceDir, 0750); err != nil {
+					t.Fatal(err)
+				}
+				chunkPath := filepath.Join(sourceDir, f.date+".chunk")
+				idxPath := filepath.Join(sourceDir, f.date+".idx")
+
+				if err := os.WriteFile(chunkPath, make([]byte, f.chunkBytes), 0640); err != nil {
+					t.Fatal(err)
+				}
+				var idxSize int64
+				if f.fifoIdx {
+					if err := syscall.Mkfifo(idxPath, 0600); err != nil {
+						t.Fatalf("Mkfifo %s: %v", idxPath, err)
+					}
+					fifoPaths = append(fifoPaths, idxPath)
+				} else {
+					writeTestIdxRecords(t, idxPath, f.recordCounts, nil)
+					info, err := os.Stat(idxPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					idxSize = info.Size()
+				}
+
+				if !f.expectKept {
+					wantReclaimed += int64(f.chunkBytes) + idxSize
+				}
+				created = append(created, createdPair{
+					chunkPath:  chunkPath,
+					idxPath:    idxPath,
+					expectKept: f.expectKept,
+				})
+			}
+
+			executor := NewRetentionExecutor(dataDir, nil, nil, 5000, 10*time.Millisecond)
+
+			type capResult struct {
+				deletedFiles   int
+				reclaimedBytes int64
+				deletedLines   int64
+				err            error
+			}
+			done := make(chan capResult, 1)
+			go func() {
+				df, rb, dl, err := executor.EnforceLogsSizeCap(tc.logsMaxSize, todayUTC)
+				done <- capResult{df, rb, dl, err}
+			}()
+
+			var res capResult
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				for _, p := range fifoPaths {
+					if wf, err := os.OpenFile(p, os.O_WRONLY, 0); err == nil {
+						_ = wf.Close()
+					}
+				}
+				<-done
+				t.Fatal("EnforceLogsSizeCap blocked opening a non-evicted .idx file")
+			}
+
+			if res.err != nil {
+				t.Fatalf("EnforceLogsSizeCap returned unexpected error: %v", res.err)
+			}
+			if res.deletedFiles != tc.wantDeletedFiles {
+				t.Errorf("deletedFiles = %d, want %d", res.deletedFiles, tc.wantDeletedFiles)
+			}
+			if res.reclaimedBytes != wantReclaimed {
+				t.Errorf("reclaimedBytes = %d, want %d", res.reclaimedBytes, wantReclaimed)
+			}
+			if res.deletedLines != tc.wantDeletedLines {
+				t.Errorf("deletedLines = %d, want %d", res.deletedLines, tc.wantDeletedLines)
+			}
+
+			for _, cp := range created {
+				_, chunkErr := os.Stat(cp.chunkPath)
+				_, idxErr := os.Stat(cp.idxPath)
+				if cp.expectKept {
+					if chunkErr != nil {
+						t.Errorf("expected kept chunk %s to exist: %v", cp.chunkPath, chunkErr)
+					}
+					if idxErr != nil {
+						t.Errorf("expected kept idx %s to exist: %v", cp.idxPath, idxErr)
+					}
+				} else {
+					if !os.IsNotExist(chunkErr) {
+						t.Errorf("expected evicted chunk %s to be deleted", cp.chunkPath)
+					}
+					if !os.IsNotExist(idxErr) {
+						t.Errorf("expected evicted idx %s to be deleted", cp.idxPath)
+					}
+				}
+			}
+		})
 	}
 }
