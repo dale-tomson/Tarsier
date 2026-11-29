@@ -3,7 +3,9 @@ package cleanup
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +16,8 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/logs"
 )
+
+const idxReadBufferSize = 1024 * logs.IndexRecordSize
 
 // PruneStats captures metrics from a chunked table prune execution.
 type PruneStats struct {
@@ -68,29 +72,76 @@ func (e *RetentionExecutor) SetSleeper(sleeper func(context.Context, time.Durati
 	}
 }
 
+// countIdxLines streams an .idx file in fixed-size chunks using buf and sums RecordCount
+// across complete IndexRecordSize records, ignoring trailing partial bytes.
+// Missing files return 0, nil.
+func countIdxLines(path string, buf []byte) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer f.Close()
+
+	if len(buf) < logs.IndexRecordSize {
+		buf = make([]byte, idxReadBufferSize)
+	} else {
+		usable := (len(buf) / logs.IndexRecordSize) * logs.IndexRecordSize
+		buf = buf[:usable]
+	}
+
+	var totalLines int64
+	carry := 0
+	for {
+		n, readErr := f.Read(buf[carry:])
+		valid := carry + n
+		fullBytes := (valid / logs.IndexRecordSize) * logs.IndexRecordSize
+		for off := 0; off < fullBytes; off += logs.IndexRecordSize {
+			meta, uErr := logs.UnmarshalIndexRecord(buf[off : off+logs.IndexRecordSize])
+			if uErr == nil {
+				totalLines += int64(meta.RecordCount)
+			}
+		}
+
+		rem := valid - fullBytes
+		if rem > 0 {
+			copy(buf[:rem], buf[fullBytes:valid])
+		}
+		carry = rem
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return totalLines, nil
+			}
+			return 0, readErr
+		}
+	}
+}
+
 // DeleteExpiredChunks deletes expired .chunk and .idx files in O(1) time via os.Remove.
 func (e *RetentionExecutor) DeleteExpiredChunks(chunks []ExpiredChunkFile) (int64, int64, error) {
+	if len(chunks) == 0 {
+		return 0, 0, nil
+	}
+
 	var totalLines int64
 	var bytesReclaimed int64
+	buf := make([]byte, idxReadBufferSize)
 
 	for _, chunk := range chunks {
 		// Calculate lines and bytes from .idx before removing
 		var chunkBytes, idxBytes int64
-		if info, err := os.Stat(chunk.ChunkPath); err == nil {
+		if info, err := os.Stat(chunk.ChunkPath); err == nil && info != nil {
 			chunkBytes = info.Size()
 		}
-		if info, err := os.Stat(chunk.IdxPath); err == nil {
+		if info, err := os.Stat(chunk.IdxPath); err == nil && info != nil {
 			idxBytes = info.Size()
 		}
 
-		if idxData, err := os.ReadFile(chunk.IdxPath); err == nil {
-			numBlocks := len(idxData) / logs.IndexRecordSize
-			for i := 0; i < numBlocks; i++ {
-				recBytes := idxData[i*logs.IndexRecordSize : (i+1)*logs.IndexRecordSize]
-				if meta, err := logs.UnmarshalIndexRecord(recBytes); err == nil {
-					totalLines += int64(meta.RecordCount)
-				}
-			}
+		if lines, err := countIdxLines(chunk.IdxPath, buf); err == nil {
+			totalLines += lines
 		}
 
 		// Remove chunk and idx files
@@ -115,7 +166,6 @@ type dayPair struct {
 	chunkPath string
 	idxPath   string
 	bytes     int64
-	lines     int64
 }
 
 // EnforceLogsSizeCap evicts oldest closed chunks until total log storage drops below 90% of logsMaxSize.
@@ -162,22 +212,11 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 			idxPath := filepath.Join(sourceDir, date+".idx")
 
 			var chunkBytes, idxBytes int64
-			if info, err := os.Stat(chunkPath); err == nil {
+			if info, err := os.Stat(chunkPath); err == nil && info != nil {
 				chunkBytes = info.Size()
 			}
-			if info, err := os.Stat(idxPath); err == nil {
+			if info, err := os.Stat(idxPath); err == nil && info != nil {
 				idxBytes = info.Size()
-			}
-
-			var lines int64
-			if idxData, err := os.ReadFile(idxPath); err == nil {
-				numBlocks := len(idxData) / logs.IndexRecordSize
-				for i := 0; i < numBlocks; i++ {
-					recBytes := idxData[i*logs.IndexRecordSize : (i+1)*logs.IndexRecordSize]
-					if meta, err := logs.UnmarshalIndexRecord(recBytes); err == nil {
-						lines += int64(meta.RecordCount)
-					}
-				}
 			}
 
 			pairBytes := chunkBytes + idxBytes
@@ -189,7 +228,6 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 				chunkPath: chunkPath,
 				idxPath:   idxPath,
 				bytes:     pairBytes,
-				lines:     lines,
 			})
 		}
 	}
@@ -217,6 +255,7 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 	var deletedFiles int
 	var reclaimedBytes int64
 	var deletedLines int64
+	buf := make([]byte, idxReadBufferSize)
 
 	for _, p := range pairs {
 		if totalBytes <= targetWatermark {
@@ -228,12 +267,15 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 			break
 		}
 
+		if lines, err := countIdxLines(p.idxPath, buf); err == nil {
+			deletedLines += lines
+		}
+
 		_ = os.Remove(p.chunkPath)
 		_ = os.Remove(p.idxPath)
 
 		totalBytes -= p.bytes
 		reclaimedBytes += p.bytes
-		deletedLines += p.lines
 		deletedFiles++
 
 		sourceDir := filepath.Dir(p.chunkPath)
