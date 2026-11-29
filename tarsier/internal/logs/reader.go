@@ -134,11 +134,12 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 	if q.Cursor != "" {
 		cTS, cTie, isMem, cErr := DecodeCursor(q.Cursor)
-		if cErr == nil {
-			cursorTS = cTS
-			cursorTie = cTie
-			isMemCursor = isMem
+		if cErr != nil {
+			return LogQueryResult{}, cErr
 		}
+		cursorTS = cTS
+		cursorTie = cTie
+		isMemCursor = isMem
 	}
 
 	var results []LogRecord
@@ -781,20 +782,27 @@ func DecodeCursor(s string) (ts int64, tie uint64, isMem bool, err error) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, fmt.Errorf("%w: invalid cursor encoding: %v", ErrInvalidQuery, err)
 	}
 	parts := strings.Split(string(raw), ":")
 	if len(parts) != 3 {
-		return 0, 0, false, errors.New("invalid cursor format")
+		return 0, 0, false, fmt.Errorf("%w: invalid cursor format", ErrInvalidQuery)
 	}
-	isMem = (parts[0] == "m")
+	switch parts[0] {
+	case "d":
+		isMem = false
+	case "m":
+		isMem = true
+	default:
+		return 0, 0, false, fmt.Errorf("%w: unknown cursor tag %q", ErrInvalidQuery, parts[0])
+	}
 	ts, err = strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, fmt.Errorf("%w: invalid cursor timestamp: %v", ErrInvalidQuery, err)
 	}
 	tie, err = strconv.ParseUint(parts[2], 10, 64)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, fmt.Errorf("%w: invalid cursor tie: %v", ErrInvalidQuery, err)
 	}
 	return ts, tie, isMem, nil
 }

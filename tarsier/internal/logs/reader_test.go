@@ -2,6 +2,8 @@ package logs
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -337,6 +339,178 @@ func TestLogQueryEngine_ReadContextAcrossBlockBoundary(t *testing.T) {
 		if records[i].TS <= records[i-1].TS {
 			t.Errorf("records not in strictly increasing order at index %d: %d <= %d", i, records[i].TS, records[i-1].TS)
 		}
+	}
+}
+
+func TestDecodeCursor_Validation(t *testing.T) {
+	encodeRaw := func(raw string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	}
+
+	tests := []struct {
+		name    string
+		cursor  string
+		wantTS  int64
+		wantTie uint64
+		wantMem bool
+		wantErr bool
+	}{
+		{
+			name:    "valid disk cursor",
+			cursor:  EncodeCursor(1700000000123456789, 42, false),
+			wantTS:  1700000000123456789,
+			wantTie: 42,
+			wantMem: false,
+		},
+		{
+			name:    "valid memory cursor",
+			cursor:  EncodeCursor(1700000000987654321, 99, true),
+			wantTS:  1700000000987654321,
+			wantTie: 99,
+			wantMem: true,
+		},
+		{
+			name:   "empty cursor",
+			cursor: "",
+		},
+		{
+			name:    "bad base64",
+			cursor:  "!!!not-valid-base64!!!",
+			wantErr: true,
+		},
+		{
+			name:    "padded base64 rejected",
+			cursor:  base64.URLEncoding.EncodeToString([]byte("d:100:1")),
+			wantErr: true,
+		},
+		{
+			name:    "too few segments",
+			cursor:  encodeRaw("d:1700000000"),
+			wantErr: true,
+		},
+		{
+			name:    "too many segments",
+			cursor:  encodeRaw("d:1700000000:42:extra"),
+			wantErr: true,
+		},
+		{
+			name:    "single segment",
+			cursor:  encodeRaw("d"),
+			wantErr: true,
+		},
+		{
+			name:    "unknown tag",
+			cursor:  encodeRaw("x:1700000000:42"),
+			wantErr: true,
+		},
+		{
+			name:    "empty tag",
+			cursor:  encodeRaw(":1700000000:42"),
+			wantErr: true,
+		},
+		{
+			name:    "v1 prefix tag rejected",
+			cursor:  encodeRaw("v1:1700000000:42"),
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric timestamp",
+			cursor:  encodeRaw("d:abc:42"),
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric tie",
+			cursor:  encodeRaw("m:1700000000:xyz"),
+			wantErr: true,
+		},
+		{
+			name:    "negative tie",
+			cursor:  encodeRaw("d:1700000000:-1"),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, tie, isMem, err := DecodeCursor(tc.cursor)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for cursor %q, got nil", tc.cursor)
+				}
+				if !errors.Is(err, ErrInvalidQuery) {
+					t.Fatalf("expected error wrapping ErrInvalidQuery, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if ts != tc.wantTS || tie != tc.wantTie || isMem != tc.wantMem {
+				t.Fatalf("got (%d, %d, %v), want (%d, %d, %v)", ts, tie, isMem, tc.wantTS, tc.wantTie, tc.wantMem)
+			}
+		})
+	}
+}
+
+func TestLogQueryEngine_Search_InvalidCursor(t *testing.T) {
+	tmpDir := t.TempDir()
+	tailCache := NewTailCache(10, 100)
+	tailCache.Push(model.LogEntry{
+		Timestamp: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC),
+		SourceID:  "1",
+		Level:     model.LevelInfo,
+		Stream:    model.StreamStdout,
+		Message:   []byte("sample line"),
+	})
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: tailCache,
+	})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		cursor string
+	}{
+		{
+			name:   "bad base64",
+			cursor: "!!!bad!!!",
+		},
+		{
+			name:   "wrong segment count",
+			cursor: base64.RawURLEncoding.EncodeToString([]byte("d:12345")),
+		},
+		{
+			name:   "unknown tag",
+			cursor: base64.RawURLEncoding.EncodeToString([]byte("z:12345:1")),
+		},
+		{
+			name:   "non-numeric timestamp",
+			cursor: base64.RawURLEncoding.EncodeToString([]byte("d:not-a-ts:1")),
+		},
+		{
+			name:   "non-numeric tie",
+			cursor: base64.RawURLEncoding.EncodeToString([]byte("m:12345:not-a-tie")),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := engine.Search(context.Background(), LogQuery{
+				SourceID: 1,
+				Cursor:   tc.cursor,
+				Limit:    10,
+			})
+			if err == nil {
+				t.Fatalf("expected error for invalid cursor %q, got nil", tc.cursor)
+			}
+			if !errors.Is(err, ErrInvalidQuery) {
+				t.Fatalf("expected error wrapping ErrInvalidQuery, got %v", err)
+			}
+		})
 	}
 }
 
