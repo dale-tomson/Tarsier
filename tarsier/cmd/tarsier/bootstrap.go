@@ -141,14 +141,20 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 	}
 
 	metricEvaluator := alert.NewMetricEvaluator(ruleCache, ingestor.Cache(), stateMachine, nil)
-	go metricEvaluator.Run(ctx)
-
 	containerEvaluator := alert.NewContainerEvaluator(ruleCache, stateMachine, nil)
-	go containerEvaluator.Run(ctx)
-
 	sourceResolver := alert.NewCachedSourceResolver(ctx, store.Config.RO, alert.DefaultSourceCacheCap)
-
 	logEvaluator := alert.NewLogEvaluator(ruleCache, sourceResolver, stateMachine, nil)
+
+	ruleCache.AddOnSwap(func(oldSet, newSet *alert.RuleSet) {
+		for _, id := range alert.RuleIDsToPurge(oldSet, newSet) {
+			metricEvaluator.PurgeRule(id)
+			containerEvaluator.PurgeRule(id)
+			logEvaluator.PurgeRule(id)
+		}
+	})
+
+	go metricEvaluator.Run(ctx)
+	go containerEvaluator.Run(ctx)
 	go logEvaluator.Run(ctx)
 
 	heartbeatWorker, err := alert.NewHeartbeatWorker(cfg.Heartbeat, alert.WithHeartbeatVersion(Version))

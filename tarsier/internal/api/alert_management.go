@@ -238,9 +238,7 @@ func (s *Server) handleImportRules(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.ruleCache != nil {
-		_ = s.ruleCache.Reload(r.Context())
-	}
+	s.reloadRuleCache()
 
 	auth.WriteJSON(w, http.StatusOK, map[string]any{
 		"imported": importedCount,

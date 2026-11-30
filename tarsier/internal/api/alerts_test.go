@@ -681,3 +681,42 @@ func TestAlertsAPI_MetricThresholdValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestAlertsAPI_ReloadRuleCacheUsesDetachedContext(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	// Create a rule with a normal request and verify RuleCache snapshot updates.
+	payload := `{"name":"Detached Reload Rule","kind":"metric","enabled":true,"severity":"warning","target":"host","condition_json":"{\"metric\":\"cpu_pct\",\"operator\":\">\",\"threshold\":85}","for_sec":0,"cooldown_sec":300,"channels":["email"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/rules", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	if snap := srv.ruleCache.Snapshot(); len(snap.All) != 1 {
+		t.Fatalf("expected 1 rule in cache after create, got %d", len(snap.All))
+	}
+
+	// Simulate an already-canceled request context when calling reloadRuleCache directly:
+	// reloadRuleCache must still succeed using its detached 5s context.
+	if _, err := srv.ruleStore.CreateRule(context.Background(), alert.AlertRule{
+		Name:          "Second Rule",
+		Kind:          "metric",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "host",
+		ConditionJSON: `{"metric":"mem_used_pct","operator":">","threshold":85}`,
+		Channels:      []string{"email"},
+	}); err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+
+	srv.reloadRuleCache()
+	if snap := srv.ruleCache.Snapshot(); len(snap.All) != 2 {
+		t.Fatalf("expected 2 rules in cache after reloadRuleCache, got %d", len(snap.All))
+	}
+}

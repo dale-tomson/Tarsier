@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,6 +14,17 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/alert"
 	"github.com/dale-tomson/Tarsier/internal/auth"
 )
+
+func (s *Server) reloadRuleCache() {
+	if s.ruleCache == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.ruleCache.Reload(ctx); err != nil {
+		log.Printf("[api] failed to reload alert rule cache: %v", err)
+	}
+}
 
 // RuleWithState combines a persistent alert rule with its live runtime state.
 type RuleWithState struct {
@@ -122,9 +135,7 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.ruleCache != nil {
-		_ = s.ruleCache.Reload(r.Context())
-	}
+	s.reloadRuleCache()
 
 	auth.WriteJSON(w, http.StatusCreated, created)
 }
@@ -187,9 +198,7 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.ruleCache != nil {
-		_ = s.ruleCache.Reload(r.Context())
-	}
+	s.reloadRuleCache()
 
 	auth.WriteJSON(w, http.StatusOK, updated)
 }
@@ -217,9 +226,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.ruleCache != nil {
-		_ = s.ruleCache.Reload(r.Context())
-	}
+	s.reloadRuleCache()
 
 	auth.WriteJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
@@ -256,9 +263,7 @@ func (s *Server) setRuleEnabledStatus(w http.ResponseWriter, r *http.Request, en
 		return
 	}
 
-	if s.ruleCache != nil {
-		_ = s.ruleCache.Reload(r.Context())
-	}
+	s.reloadRuleCache()
 
 	auth.WriteJSON(w, http.StatusOK, map[string]any{"id": id, "enabled": enabled})
 }
