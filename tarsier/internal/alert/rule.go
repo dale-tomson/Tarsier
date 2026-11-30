@@ -184,11 +184,11 @@ func CompileRule(r AlertRule) (*CompiledRule, error) {
 	}
 
 	if r.ForSec < 0 || r.ForSec > MaxForSec {
-		return nil, fmt.Errorf("for_sec %d out of range (0..%d)", r.ForSec, MaxForSec)
+		return nil, fmt.Errorf("for_sec %d out of range (0..%d seconds / 24 hours)", r.ForSec, MaxForSec)
 	}
 
 	if r.CooldownSec < 0 || r.CooldownSec > MaxCooldownSec {
-		return nil, fmt.Errorf("cooldown_sec %d out of range (0..%d)", r.CooldownSec, MaxCooldownSec)
+		return nil, fmt.Errorf("cooldown_sec %d out of range (0..%d seconds / 7 days)", r.CooldownSec, MaxCooldownSec)
 	}
 
 	if len(r.Channels) == 0 {
