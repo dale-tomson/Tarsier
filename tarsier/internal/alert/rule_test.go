@@ -1,10 +1,12 @@
 package alert
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -869,5 +871,144 @@ func TestRuleCache_Reload_PreservesLegacyOutOfRangeRule(t *testing.T) {
 	}
 	if loaded.MetricCond == nil || loaded.MetricCond.Threshold != 150 {
 		t.Fatalf("expected threshold 150 preserved, got %+v", loaded.MetricCond)
+	}
+}
+
+func TestRuleCache_ReloadSkipsInvalidRowWithWarning(t *testing.T) {
+	dbStore, err := db.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer dbStore.Close()
+
+	ctx := context.Background()
+	store := NewRuleStore(dbStore.Config)
+	validRule, err := store.CreateRule(ctx, AlertRule{
+		Name:          "Valid Metric Rule",
+		Kind:          "metric",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "host",
+		ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":85}`,
+		Channels:      []string{"discord"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRule failed: %v", err)
+	}
+
+	nowSec := time.Now().UTC().Unix()
+	var badID int64
+	err = dbStore.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(txCtx, `
+			INSERT INTO alert_rule (
+				name, kind, enabled, severity, target, condition_json,
+				for_sec, cooldown_sec, channels_json, notify_recovery, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			"Corrupted Rule", "metric", 1, "warning", "host",
+			`{not-valid-json`,
+			0, 300, `["discord"]`, 1, nowSec, nowSec,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		badID, execErr = res.LastInsertId()
+		return execErr
+	})
+	if err != nil {
+		t.Fatalf("direct insert corrupted rule failed: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevWriter)
+
+	cache := NewRuleCache(store)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload should succeed when skipping invalid row, got: %v", err)
+	}
+
+	snap := cache.Snapshot()
+	if len(snap.All) != 1 || snap.ByID[validRule.ID] == nil {
+		t.Fatalf("expected only valid rule %d loaded, got %+v", validRule.ID, snap.All)
+	}
+	if snap.ByID[badID] != nil {
+		t.Fatalf("expected invalid rule %d to be skipped", badID)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "skipping uncompilable rule") || !strings.Contains(logged, "Corrupted Rule") {
+		t.Fatalf("expected warning log for skipped rule, got: %q", logged)
+	}
+}
+
+func TestRuleIDsToPurge(t *testing.T) {
+	t0 := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	mkCompiled := func(id int64, enabled bool, forSec int, updated time.Time) *CompiledRule {
+		return &CompiledRule{
+			AlertRule: AlertRule{
+				ID:            id,
+				Name:          fmt.Sprintf("rule-%d", id),
+				Kind:          "metric",
+				Enabled:       enabled,
+				Severity:      "warning",
+				Target:        "host",
+				ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":80}`,
+				ForSec:        forSec,
+				CooldownSec:   300,
+				UpdatedAt:     updated,
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		oldSet *RuleSet
+		newSet *RuleSet
+		want   []int64
+	}{
+		{
+			name:   "nil oldSet returns nil",
+			oldSet: nil,
+			newSet: &RuleSet{ByID: map[int64]*CompiledRule{1: mkCompiled(1, true, 0, t0)}},
+			want:   nil,
+		},
+		{
+			name: "deleted disabled and changed purged while untouched preserved",
+			oldSet: &RuleSet{
+				ByID: map[int64]*CompiledRule{
+					1: mkCompiled(1, true, 0, t0),  // deleted
+					2: mkCompiled(2, true, 0, t0),  // disabled
+					3: mkCompiled(3, true, 0, t0),  // updated ForSec
+					4: mkCompiled(4, true, 0, t0),  // updated UpdatedAt
+					5: mkCompiled(5, true, 30, t0), // untouched
+				},
+			},
+			newSet: &RuleSet{
+				ByID: map[int64]*CompiledRule{
+					2: mkCompiled(2, false, 0, t0),
+					3: mkCompiled(3, true, 60, t0),
+					4: mkCompiled(4, true, 0, t0.Add(time.Second)),
+					5: mkCompiled(5, true, 30, t0),
+					6: mkCompiled(6, true, 0, t0), // newly added
+				},
+			},
+			want: []int64{1, 2, 3, 4},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RuleIDsToPurge(tc.oldSet, tc.newSet)
+			if len(got) != len(tc.want) {
+				t.Fatalf("RuleIDsToPurge = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("RuleIDsToPurge = %v, want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }

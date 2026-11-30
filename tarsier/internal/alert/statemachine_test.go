@@ -526,3 +526,557 @@ func TestStateMachine_EphemeralTargetNoMapLeak(t *testing.T) {
 		t.Fatalf("expected len(sm.states) == 1 (only active firing target), got %d", statesCount)
 	}
 }
+
+func TestStateMachine_TableTransitionsAndExecWriteCount(t *testing.T) {
+	type step struct {
+		advance       time.Duration
+		breached      bool
+		val           float64
+		overrideSev   string
+		wantState     AlertState
+		wantActive    int
+		wantNotifs    int
+		wantLastState string
+		wantMaxWrites uint64
+	}
+
+	tests := []struct {
+		name           string
+		forSec         int
+		cooldownSec    int
+		severity       string
+		notifyRecovery bool
+		steps          []step
+	}{
+		{
+			name:           "instant fire and recover with notify_recovery",
+			forSec:         0,
+			cooldownSec:    300,
+			severity:       "warning",
+			notifyRecovery: true,
+			steps: []step{
+				{advance: 0, breached: true, val: 95, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 30 * time.Second, breached: false, val: 40, wantState: StateOK, wantActive: 0, wantNotifs: 2, wantLastState: "resolved", wantMaxWrites: 1},
+			},
+		},
+		{
+			name:           "cooldown_sec 0 suppresses repeat notifications unless escalated",
+			forSec:         0,
+			cooldownSec:    0,
+			severity:       "warning",
+			notifyRecovery: false,
+			steps: []step{
+				{advance: 0, breached: true, val: 91, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 120 * time.Second, breached: true, val: 92, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 3600 * time.Second, breached: true, val: 93, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 10 * time.Second, breached: true, val: 99, overrideSev: "critical", wantState: StateFiring, wantActive: 1, wantNotifs: 2, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 10 * time.Second, breached: false, val: 30, wantState: StateOK, wantActive: 0, wantNotifs: 2, wantLastState: "firing", wantMaxWrites: 1},
+			},
+		},
+		{
+			name:           "cooldown_sec > 0 suppresses then repeats after cooldown and escalation",
+			forSec:         30,
+			cooldownSec:    120,
+			severity:       "info",
+			notifyRecovery: true,
+			steps: []step{
+				{advance: 0, breached: true, val: 88, wantState: StatePending, wantActive: 0, wantNotifs: 0, wantMaxWrites: 1},
+				{advance: 30 * time.Second, breached: true, val: 89, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 60 * time.Second, breached: true, val: 90, wantState: StateFiring, wantActive: 1, wantNotifs: 1, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 70 * time.Second, breached: true, val: 91, wantState: StateFiring, wantActive: 1, wantNotifs: 2, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 10 * time.Second, breached: true, val: 95, overrideSev: "warning", wantState: StateFiring, wantActive: 1, wantNotifs: 3, wantLastState: "firing", wantMaxWrites: 1},
+				{advance: 10 * time.Second, breached: false, val: 50, wantState: StateOK, wantActive: 0, wantNotifs: 4, wantLastState: "resolved", wantMaxWrites: 1},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbStore, err := db.Open(context.Background(), t.TempDir())
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer dbStore.Close()
+
+			ctx := context.Background()
+			ruleStore := NewRuleStore(dbStore.Config)
+			created, err := ruleStore.CreateRule(ctx, AlertRule{
+				Name:           "Table Transition Rule",
+				Kind:           "metric",
+				Enabled:        true,
+				Severity:       tc.severity,
+				Target:         "host",
+				ConditionJSON:  `{"metric":"cpu_pct","operator":">","threshold":80.0}`,
+				ForSec:         tc.forSec,
+				CooldownSec:    tc.cooldownSec,
+				Channels:       []string{"discord"},
+				NotifyRecovery: tc.notifyRecovery,
+			})
+			if err != nil {
+				t.Fatalf("CreateRule: %v", err)
+			}
+
+			cache := NewRuleCache(ruleStore)
+			if err := cache.Reload(ctx); err != nil {
+				t.Fatalf("Reload: %v", err)
+			}
+			baseRule := cache.Snapshot().ByID[created.ID]
+
+			clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+			disp := &mockDispatcher{}
+			sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+
+			for i, st := range tc.steps {
+				clock.Advance(st.advance)
+				obsRule := *baseRule
+				if st.overrideSev != "" {
+					obsRule.Severity = st.overrideSev
+				}
+
+				beforeWrites := dbStore.Config.Writer.Stats().Executed
+				sm.Observe(ctx, EvalObservation{
+					Rule:     &obsRule,
+					Target:   "host",
+					Breached: st.breached,
+					Value:    st.val,
+					Summary:  fmt.Sprintf("step %d value %.1f", i, st.val),
+					At:       clock.Now(),
+				})
+				writeDelta := dbStore.Config.Writer.Stats().Executed - beforeWrites
+				if writeDelta > st.wantMaxWrites {
+					t.Fatalf("step %d: expected <= %d ExecWrite, got %d", i, st.wantMaxWrites, writeDelta)
+				}
+
+				active := sm.ActiveAlerts()
+				if len(active) != st.wantActive {
+					t.Fatalf("step %d: expected %d active alerts, got %d (%+v)", i, st.wantActive, len(active), active)
+				}
+
+				all := sm.AllStates()
+				if st.wantState == StateOK {
+					if len(all) != 0 {
+						t.Fatalf("step %d: expected 0 tracked states, got %+v", i, all)
+					}
+				} else if len(all) != 1 || all[0].State != st.wantState {
+					t.Fatalf("step %d: expected state %s, got %+v", i, st.wantState, all)
+				}
+
+				notifs := disp.Notifications()
+				if len(notifs) != st.wantNotifs {
+					t.Fatalf("step %d: expected %d notifications, got %d", i, st.wantNotifs, len(notifs))
+				}
+				if st.wantNotifs > 0 && st.wantLastState != "" && notifs[len(notifs)-1].State != st.wantLastState {
+					t.Fatalf("step %d: expected last notification state %q, got %q", i, st.wantLastState, notifs[len(notifs)-1].State)
+				}
+			}
+		})
+	}
+}
+
+func TestStateMachine_FailedExecWriteLeavesMemoryUnchangedAndNoNotification(t *testing.T) {
+	tests := []struct {
+		name        string
+		forSec      int
+		cooldownSec int
+		setupSteps  []struct {
+			advance  time.Duration
+			breached bool
+			val      float64
+		}
+		failAdvance  time.Duration
+		failBreached bool
+		failVal      float64
+		wantState    AlertState
+		wantVal      float64
+		wantCount    int
+	}{
+		{
+			name:         "pending transition write fails",
+			forSec:       60,
+			cooldownSec:  300,
+			failBreached: true,
+			failVal:      92,
+			wantCount:    0,
+		},
+		{
+			name:         "instant fire write fails",
+			forSec:       0,
+			cooldownSec:  300,
+			failBreached: true,
+			failVal:      95,
+			wantCount:    0,
+		},
+		{
+			name:        "pending to firing transition write fails",
+			forSec:      30,
+			cooldownSec: 300,
+			setupSteps: []struct {
+				advance  time.Duration
+				breached bool
+				val      float64
+			}{
+				{advance: 0, breached: true, val: 88},
+			},
+			failAdvance:  35 * time.Second,
+			failBreached: true,
+			failVal:      96,
+			wantState:    StatePending,
+			wantVal:      88,
+			wantCount:    1,
+		},
+		{
+			name:        "ongoing cooldown notify write fails",
+			forSec:      0,
+			cooldownSec: 60,
+			setupSteps: []struct {
+				advance  time.Duration
+				breached bool
+				val      float64
+			}{
+				{advance: 0, breached: true, val: 91},
+			},
+			failAdvance:  70 * time.Second,
+			failBreached: true,
+			failVal:      99,
+			wantState:    StateFiring,
+			wantVal:      91,
+			wantCount:    1,
+		},
+		{
+			name:        "recovery from pending write fails",
+			forSec:      60,
+			cooldownSec: 300,
+			setupSteps: []struct {
+				advance  time.Duration
+				breached bool
+				val      float64
+			}{
+				{advance: 0, breached: true, val: 85},
+			},
+			failAdvance:  10 * time.Second,
+			failBreached: false,
+			failVal:      40,
+			wantState:    StatePending,
+			wantVal:      85,
+			wantCount:    1,
+		},
+		{
+			name:        "recovery from firing write fails",
+			forSec:      0,
+			cooldownSec: 300,
+			setupSteps: []struct {
+				advance  time.Duration
+				breached bool
+				val      float64
+			}{
+				{advance: 0, breached: true, val: 91},
+			},
+			failAdvance:  20 * time.Second,
+			failBreached: false,
+			failVal:      40,
+			wantState:    StateFiring,
+			wantVal:      91,
+			wantCount:    1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbStore, err := db.Open(context.Background(), t.TempDir())
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer dbStore.Close()
+
+			ctx := context.Background()
+			ruleStore := NewRuleStore(dbStore.Config)
+			created, err := ruleStore.CreateRule(ctx, AlertRule{
+				Name:           "Write Fail Rule",
+				Kind:           "metric",
+				Enabled:        true,
+				Severity:       "critical",
+				Target:         "host",
+				ConditionJSON:  `{"metric":"cpu_pct","operator":">","threshold":80.0}`,
+				ForSec:         tc.forSec,
+				CooldownSec:    tc.cooldownSec,
+				Channels:       []string{"discord"},
+				NotifyRecovery: true,
+			})
+			if err != nil {
+				t.Fatalf("CreateRule: %v", err)
+			}
+
+			cache := NewRuleCache(ruleStore)
+			if err := cache.Reload(ctx); err != nil {
+				t.Fatalf("Reload: %v", err)
+			}
+			compiled := cache.Snapshot().ByID[created.ID]
+
+			clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+			disp := &mockDispatcher{}
+			sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+
+			for _, step := range tc.setupSteps {
+				clock.Advance(step.advance)
+				sm.Observe(ctx, EvalObservation{
+					Rule:     compiled,
+					Target:   "host",
+					Breached: step.breached,
+					Value:    step.val,
+					Summary:  "setup",
+					At:       clock.Now(),
+				})
+			}
+			disp.Clear()
+
+			// Force subsequent ExecWrite calls to fail by closing the single-writer queue.
+			if err := dbStore.Config.Writer.Close(ctx); err != nil {
+				t.Fatalf("Writer.Close: %v", err)
+			}
+
+			clock.Advance(tc.failAdvance)
+			sm.Observe(ctx, EvalObservation{
+				Rule:     compiled,
+				Target:   "host",
+				Breached: tc.failBreached,
+				Value:    tc.failVal,
+				Summary:  "failed write",
+				At:       clock.Now(),
+			})
+
+			if len(disp.Notifications()) != 0 {
+				t.Fatalf("expected 0 notifications when ExecWrite fails, got %+v", disp.Notifications())
+			}
+
+			states := sm.AllStates()
+			if len(states) != tc.wantCount {
+				t.Fatalf("expected %d states after failed ExecWrite, got %+v", tc.wantCount, states)
+			}
+			if tc.wantCount > 0 {
+				if states[0].State != tc.wantState || states[0].LastValue != tc.wantVal {
+					t.Fatalf("expected unchanged state=%s val=%.1f, got state=%s val=%.1f",
+						tc.wantState, tc.wantVal, states[0].State, states[0].LastValue)
+				}
+			}
+		})
+	}
+}
+
+func TestStateMachine_OnRulesSwappedBatchPurge(t *testing.T) {
+	dbStore, err := db.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ctx := context.Background()
+	ruleStore := NewRuleStore(dbStore.Config)
+
+	mkRule := func(name, target string, forSec int) AlertRule {
+		r, err := ruleStore.CreateRule(ctx, AlertRule{
+			Name:          name,
+			Kind:          "metric",
+			Enabled:       true,
+			Severity:      "critical",
+			Target:        target,
+			ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":80.0}`,
+			ForSec:        forSec,
+			CooldownSec:   300,
+			Channels:      []string{"discord"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule(%s): %v", name, err)
+		}
+		return r
+	}
+
+	rDeleted := mkRule("Deleted Rule", "container:*", 0)
+	rDisabled := mkRule("Disabled Rule", "host", 0)
+	rUpdated := mkRule("Updated Rule", "disk:*", 60)
+	rUntouched := mkRule("Untouched Rule", "host", 0)
+
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	snap := cache.Snapshot()
+
+	clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+
+	// Fire two targets on deleted rule, one on disabled rule, pending on updated rule, firing on untouched rule.
+	sm.Observe(ctx, EvalObservation{Rule: snap.ByID[rDeleted.ID], Target: "container:a", Breached: true, Value: 90, At: clock.Now()})
+	sm.Observe(ctx, EvalObservation{Rule: snap.ByID[rDeleted.ID], Target: "container:b", Breached: true, Value: 91, At: clock.Now()})
+	sm.Observe(ctx, EvalObservation{Rule: snap.ByID[rDisabled.ID], Target: "host", Breached: true, Value: 92, At: clock.Now()})
+	sm.Observe(ctx, EvalObservation{Rule: snap.ByID[rUpdated.ID], Target: "disk:/", Breached: true, Value: 93, At: clock.Now()})
+	sm.Observe(ctx, EvalObservation{Rule: snap.ByID[rUntouched.ID], Target: "host", Breached: true, Value: 94, At: clock.Now()})
+
+	if len(sm.AllStates()) != 5 {
+		t.Fatalf("expected 5 tracked states before swap, got %d", len(sm.AllStates()))
+	}
+
+	// Mutate DB rules directly via DeleteRule / SetRuleEnabled / UpdateRule without triggering Reload yet.
+	if err := ruleStore.DeleteRule(ctx, rDeleted.ID); err != nil {
+		t.Fatalf("DeleteRule: %v", err)
+	}
+	if err := ruleStore.SetRuleEnabled(ctx, rDisabled.ID, false); err != nil {
+		t.Fatalf("SetRuleEnabled: %v", err)
+	}
+	rUpdated.ForSec = 120
+	if _, err := ruleStore.UpdateRule(ctx, rUpdated); err != nil {
+		t.Fatalf("UpdateRule: %v", err)
+	}
+
+	// Reload triggers OnRulesSwapped, which must batch all 4 purged states + 3 event resolves into ONE ExecWrite.
+	beforeWrites := dbStore.Config.Writer.Stats().Executed
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("Reload after mutations: %v", err)
+	}
+	writeDelta := dbStore.Config.Writer.Stats().Executed - beforeWrites
+	if writeDelta != 1 {
+		t.Fatalf("expected exactly 1 batched ExecWrite in OnRulesSwapped, got %d", writeDelta)
+	}
+
+	remaining := sm.AllStates()
+	if len(remaining) != 1 || remaining[0].RuleID != rUntouched.ID {
+		t.Fatalf("expected only untouched rule %d remaining, got %+v", rUntouched.ID, remaining)
+	}
+
+	events, err := ruleStore.ListAlertEvents(ctx, EventFilter{})
+	if err != nil {
+		t.Fatalf("ListAlertEvents: %v", err)
+	}
+	var openCount, resolvedCount int
+	for _, ev := range events {
+		switch ev.State {
+		case "firing":
+			openCount++
+			if ev.RuleID != rUntouched.ID {
+				t.Errorf("unexpected still-firing event for rule %d", ev.RuleID)
+			}
+		case "resolved":
+			resolvedCount++
+		}
+	}
+	if openCount != 1 || resolvedCount != 3 {
+		t.Fatalf("expected 1 open and 3 resolved events, got open=%d resolved=%d", openCount, resolvedCount)
+	}
+}
+
+func TestStateMachine_StaleObservationDropped(t *testing.T) {
+	tests := []struct {
+		name         string
+		mutateCache  func(t *testing.T, ctx context.Context, store *RuleStore, cache *RuleCache, rule AlertRule, stale *CompiledRule) *CompiledRule
+		wantAccepted bool
+	}{
+		{
+			name: "deleted rule observation dropped",
+			mutateCache: func(t *testing.T, ctx context.Context, store *RuleStore, cache *RuleCache, rule AlertRule, stale *CompiledRule) *CompiledRule {
+				if err := store.DeleteRule(ctx, rule.ID); err != nil {
+					t.Fatalf("DeleteRule: %v", err)
+				}
+				if err := cache.Reload(ctx); err != nil {
+					t.Fatalf("Reload: %v", err)
+				}
+				return stale
+			},
+			wantAccepted: false,
+		},
+		{
+			name: "disabled rule observation dropped",
+			mutateCache: func(t *testing.T, ctx context.Context, store *RuleStore, cache *RuleCache, rule AlertRule, stale *CompiledRule) *CompiledRule {
+				if err := store.SetRuleEnabled(ctx, rule.ID, false); err != nil {
+					t.Fatalf("SetRuleEnabled: %v", err)
+				}
+				if err := cache.Reload(ctx); err != nil {
+					t.Fatalf("Reload: %v", err)
+				}
+				return stale
+			},
+			wantAccepted: false,
+		},
+		{
+			name: "older UpdatedAt observation dropped",
+			mutateCache: func(t *testing.T, ctx context.Context, store *RuleStore, cache *RuleCache, rule AlertRule, stale *CompiledRule) *CompiledRule {
+				rule.ForSec = 10
+				if _, err := store.UpdateRule(ctx, rule); err != nil {
+					t.Fatalf("UpdateRule: %v", err)
+				}
+				if err := cache.Reload(ctx); err != nil {
+					t.Fatalf("Reload: %v", err)
+				}
+				olderCopy := *stale
+				olderCopy.UpdatedAt = cache.Snapshot().ByID[rule.ID].UpdatedAt.Add(-2 * time.Second)
+				return &olderCopy
+			},
+			wantAccepted: false,
+		},
+		{
+			name: "matching live rule accepted",
+			mutateCache: func(t *testing.T, ctx context.Context, store *RuleStore, cache *RuleCache, rule AlertRule, stale *CompiledRule) *CompiledRule {
+				return stale
+			},
+			wantAccepted: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbStore, err := db.Open(context.Background(), t.TempDir())
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer dbStore.Close()
+
+			ctx := context.Background()
+			ruleStore := NewRuleStore(dbStore.Config)
+			rule, err := ruleStore.CreateRule(ctx, AlertRule{
+				Name:          "Stale Check Rule",
+				Kind:          "metric",
+				Enabled:       true,
+				Severity:      "critical",
+				Target:        "host",
+				ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":80.0}`,
+				ForSec:        0,
+				CooldownSec:   300,
+				Channels:      []string{"discord"},
+			})
+			if err != nil {
+				t.Fatalf("CreateRule: %v", err)
+			}
+
+			cache := NewRuleCache(ruleStore)
+			if err := cache.Reload(ctx); err != nil {
+				t.Fatalf("Reload: %v", err)
+			}
+			staleRule := cache.Snapshot().ByID[rule.ID]
+
+			clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+			disp := &mockDispatcher{}
+			sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+
+			obsRule := tc.mutateCache(t, ctx, ruleStore, cache, rule, staleRule)
+			sm.Observe(ctx, EvalObservation{
+				Rule:     obsRule,
+				Target:   "host",
+				Breached: true,
+				Value:    95,
+				Summary:  "cpu 95%",
+				At:       clock.Now(),
+			})
+
+			gotCount := len(sm.AllStates())
+			gotNotifs := len(disp.Notifications())
+			if tc.wantAccepted {
+				if gotCount != 1 || gotNotifs != 1 {
+					t.Fatalf("expected observation accepted (1 state, 1 notif), got states=%d notifs=%d", gotCount, gotNotifs)
+				}
+			} else {
+				if gotCount != 0 || gotNotifs != 0 {
+					t.Fatalf("expected stale observation dropped (0 states, 0 notifs), got states=%d notifs=%d", gotCount, gotNotifs)
+				}
+			}
+		})
+	}
+}

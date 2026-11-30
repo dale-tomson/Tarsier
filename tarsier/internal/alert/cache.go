@@ -3,6 +3,8 @@ package alert
 import (
 	"context"
 	"fmt"
+	"log"
+	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -20,10 +22,12 @@ type RuleSet struct {
 // RuleCacheOption provides configuration options for RuleCache.
 type RuleCacheOption func(*RuleCache)
 
-// WithOnSwap sets a callback invoked whenever a new RuleSet snapshot is atomically installed.
+// WithOnSwap registers a callback invoked whenever a new RuleSet snapshot is atomically installed.
 func WithOnSwap(fn func(oldSet, newSet *RuleSet)) RuleCacheOption {
 	return func(c *RuleCache) {
-		c.onSwap = fn
+		if fn != nil {
+			c.onSwaps = append(c.onSwaps, fn)
+		}
 	}
 }
 
@@ -32,7 +36,7 @@ type RuleCache struct {
 	store    *RuleStore
 	current  atomic.Pointer[RuleSet]
 	reloadMu sync.Mutex
-	onSwap   func(oldSet, newSet *RuleSet)
+	onSwaps  []func(oldSet, newSet *RuleSet)
 }
 
 // NewRuleCache creates a new RuleCache initialized with an empty RuleSet snapshot.
@@ -58,11 +62,25 @@ func NewRuleCache(store *RuleStore, opts ...RuleCacheOption) *RuleCache {
 	return c
 }
 
-// SetOnSwap sets or replaces the callback invoked when a new RuleSet is installed.
+// SetOnSwap replaces all swap callbacks with fn (or clears them if fn is nil).
 func (c *RuleCache) SetOnSwap(fn func(oldSet, newSet *RuleSet)) {
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
-	c.onSwap = fn
+	if fn == nil {
+		c.onSwaps = nil
+		return
+	}
+	c.onSwaps = []func(oldSet, newSet *RuleSet){fn}
+}
+
+// AddOnSwap appends a callback invoked whenever a new RuleSet is installed.
+func (c *RuleCache) AddOnSwap(fn func(oldSet, newSet *RuleSet)) {
+	if fn == nil {
+		return
+	}
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+	c.onSwaps = append(c.onSwaps, fn)
 }
 
 // Snapshot returns the current immutable RuleSet in a single lock-free atomic load.
@@ -98,7 +116,7 @@ func (c *RuleCache) Reload(ctx context.Context) error {
 	for _, raw := range rawRules {
 		compiled, compErr := CompileRule(raw)
 		if compErr != nil {
-			// Skip rules that fail compilation (e.g. corrupted in DB) but log/record error
+			log.Printf("[alert] skipping uncompilable rule id=%d name=%q: %v", raw.ID, raw.Name, compErr)
 			continue
 		}
 
@@ -119,9 +137,44 @@ func (c *RuleCache) Reload(ctx context.Context) error {
 
 	c.current.Store(newSet)
 
-	if c.onSwap != nil {
-		c.onSwap(oldSet, newSet)
+	for _, fn := range c.onSwaps {
+		fn(oldSet, newSet)
 	}
 
 	return nil
+}
+
+// RuleIDsToPurge returns rule IDs from oldSet that were deleted, disabled, or modified in newSet.
+func RuleIDsToPurge(oldSet, newSet *RuleSet) []int64 {
+	if oldSet == nil || len(oldSet.ByID) == 0 {
+		return nil
+	}
+
+	var ids []int64
+	for id, oldRule := range oldSet.ByID {
+		if newSet == nil {
+			ids = append(ids, id)
+			continue
+		}
+		newRule, exists := newSet.ByID[id]
+		if !exists || newRule == nil || !newRule.Enabled || ruleChanged(oldRule, newRule) {
+			ids = append(ids, id)
+		}
+	}
+
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+func ruleChanged(oldRule, newRule *CompiledRule) bool {
+	if oldRule == nil || newRule == nil {
+		return oldRule != newRule
+	}
+	return !newRule.UpdatedAt.Equal(oldRule.UpdatedAt) ||
+		newRule.Kind != oldRule.Kind ||
+		newRule.ForSec != oldRule.ForSec ||
+		newRule.CooldownSec != oldRule.CooldownSec ||
+		newRule.Severity != oldRule.Severity ||
+		newRule.Target != oldRule.Target ||
+		newRule.ConditionJSON != oldRule.ConditionJSON
 }
