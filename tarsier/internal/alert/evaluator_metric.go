@@ -148,6 +148,7 @@ func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
 	}
 
 	// Automatic recovery for disappeared targets (e.g. unmounted disk)
+	var recoveryObs []EvalObservation
 	e.mu.Lock()
 	for key := range e.activeBreach {
 		if !currentTickTargets[key] {
@@ -155,7 +156,7 @@ func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
 			// Target disappeared; emit recovery observation
 			rule := snap.ByID[key.ruleID]
 			if rule != nil {
-				e.sink.Observe(ctx, EvalObservation{
+				recoveryObs = append(recoveryObs, EvalObservation{
 					Rule:     rule,
 					Target:   key.target,
 					Breached: false,
@@ -170,6 +171,22 @@ func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
 		}
 	}
 	e.mu.Unlock()
+
+	for _, obs := range recoveryObs {
+		e.sink.Observe(ctx, obs)
+	}
+}
+
+// PurgeRule removes active breach tracking state for a specific rule ID.
+func (e *MetricEvaluator) PurgeRule(ruleID int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for k := range e.activeBreach {
+		if k.ruleID == ruleID {
+			delete(e.activeBreach, k)
+		}
+	}
 }
 
 func (e *MetricEvaluator) resolveTargets(rule *CompiledRule, rawMetric string) []string {

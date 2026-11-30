@@ -250,9 +250,9 @@ func (e *ContainerEvaluator) SweepWindows(ctx context.Context) {
 	nowSec := e.clock.Now().UTC().Unix()
 	nowTime := time.Unix(nowSec, 0).UTC()
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	var observations []EvalObservation
 
+	e.mu.Lock()
 	for key, st := range e.windows {
 		rule := snap.ByID[key.ruleID]
 		if rule == nil || !rule.Enabled || rule.ContainerCond == nil {
@@ -281,7 +281,7 @@ func (e *ContainerEvaluator) SweepWindows(ctx context.Context) {
 			st.breached = false
 			target := "container:" + key.containerName
 
-			e.sink.Observe(ctx, EvalObservation{
+			observations = append(observations, EvalObservation{
 				Rule:     rule,
 				Target:   target,
 				Breached: false,
@@ -301,6 +301,11 @@ func (e *ContainerEvaluator) SweepWindows(ctx context.Context) {
 		if len(st.timestamps) == 0 && !st.breached {
 			delete(e.windows, key)
 		}
+	}
+	e.mu.Unlock()
+
+	for _, obs := range observations {
+		e.sink.Observe(ctx, obs)
 	}
 }
 
