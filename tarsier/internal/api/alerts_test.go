@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/alert"
+	"github.com/dale-tomson/Tarsier/internal/auth"
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/logs"
@@ -718,5 +720,151 @@ func TestAlertsAPI_ReloadRuleCacheUsesDetachedContext(t *testing.T) {
 	srv.reloadRuleCache()
 	if snap := srv.ruleCache.Snapshot(); len(snap.All) != 2 {
 		t.Fatalf("expected 2 rules in cache after reloadRuleCache, got %d", len(snap.All))
+	}
+}
+
+func TestAlertsAPI_HistoryCursorPagination(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	const (
+		olderTS = int64(1700000050)
+		sameTS  = int64(1700000100)
+	)
+
+	seedTimestamps := []int64{olderTS, sameTS, sameTS, sameTS, sameTS}
+	seededIDs := make([]int64, 0, len(seedTimestamps))
+	for i, ts := range seedTimestamps {
+		id, err := srv.ruleStore.InsertAlertEvent(context.Background(), alert.AlertEvent{
+			RuleID:       1,
+			RuleName:     fmt.Sprintf("Rule %d", i+1),
+			Target:       "host",
+			Severity:     "warning",
+			State:        "firing",
+			Started:      ts - 10,
+			Summary:      fmt.Sprintf("event %d", i+1),
+			NotifyStatus: "delivered:mock",
+			CreatedAt:    time.Unix(ts, 0).UTC(),
+		})
+		if err != nil {
+			t.Fatalf("InsertAlertEvent[%d] failed: %v", i, err)
+		}
+		seededIDs = append(seededIDs, id)
+	}
+
+	expectedOrder := []int64{seededIDs[4], seededIDs[3], seededIDs[2], seededIDs[1], seededIDs[0]}
+
+	t.Run("composite keyset cursor pages same-second events without skips or duplicates", func(t *testing.T) {
+		var collected []int64
+		cursor := ""
+
+		for page := 0; page < 10; page++ {
+			targetURL := "/api/v1/alerts/history?limit=2"
+			if cursor != "" {
+				targetURL += "&cursor=" + url.QueryEscape(cursor)
+			}
+			req := httptest.NewRequest(http.MethodGet, targetURL, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("page %d expected 200, got %d: %s", page, rec.Code, rec.Body.String())
+			}
+
+			var rawEvents []struct {
+				ID        int64  `json:"id"`
+				CreatedAt string `json:"created_at"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &rawEvents); err != nil {
+				t.Fatalf("page %d decode failed: %v", page, err)
+			}
+			if len(rawEvents) == 0 {
+				break
+			}
+
+			for _, ev := range rawEvents {
+				collected = append(collected, ev.ID)
+			}
+
+			last := rawEvents[len(rawEvents)-1]
+			parsedCreatedAt, err := time.Parse(time.RFC3339, last.CreatedAt)
+			if err != nil {
+				t.Fatalf("page %d invalid created_at %q: %v", page, last.CreatedAt, err)
+			}
+			cursor = fmt.Sprintf("%d:%d", parsedCreatedAt.UTC().Unix(), last.ID)
+		}
+
+		if len(collected) != len(expectedOrder) {
+			t.Fatalf("collected %d events %v, want %d events %v", len(collected), collected, len(expectedOrder), expectedOrder)
+		}
+		seen := make(map[int64]int)
+		for i, id := range collected {
+			seen[id]++
+			if seen[id] > 1 {
+				t.Fatalf("duplicate event id %d in %v", id, collected)
+			}
+			if id != expectedOrder[i] {
+				t.Fatalf("collected[%d] = %d, want %d (full=%v)", i, id, expectedOrder[i], collected)
+			}
+		}
+	})
+
+	t.Run("plain integer cursor remains backward compatible", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/alerts/history?limit=10&cursor=%d", sameTS), nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var events []alert.AlertEvent
+		if err := json.Unmarshal(rec.Body.Bytes(), &events); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if len(events) != 1 || events[0].ID != seededIDs[0] {
+			t.Fatalf("expected only older event ID %d, got %+v", seededIDs[0], events)
+		}
+	})
+
+	malformedCases := []struct {
+		name   string
+		cursor string
+	}{
+		{name: "non-numeric", cursor: "not-a-cursor"},
+		{name: "zero timestamp", cursor: "0"},
+		{name: "negative timestamp", cursor: "-10"},
+		{name: "missing id", cursor: "1700000100:"},
+		{name: "missing timestamp", cursor: ":42"},
+		{name: "zero id", cursor: "1700000100:0"},
+		{name: "negative id", cursor: "1700000100:-5"},
+		{name: "extra colon", cursor: "1700000100:42:1"},
+		{name: "whitespace only", cursor: "   "},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run("malformed cursor "+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/history?cursor="+url.QueryEscape(tc.cursor), nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("cursor=%q expected 400, got %d: %s", tc.cursor, rec.Code, rec.Body.String())
+			}
+
+			var errResp auth.ErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("decode error response failed: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("cursor=%q expected error code invalid_param, got %q", tc.cursor, errResp.Error.Code)
+			}
+			if errResp.Error.Message == "" {
+				t.Errorf("cursor=%q expected non-empty error message", tc.cursor)
+			}
+		})
 	}
 }
