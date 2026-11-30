@@ -233,10 +233,10 @@ func TestPreviewLogRule_TargetFilteringAndPerSourceThreshold(t *testing.T) {
 }
 
 type countingConnector struct {
-	drv           driver.Driver
-	dsn           string
-	totalCount    *atomic.Int64
-	sourceCount   *atomic.Int64
+	drv         driver.Driver
+	dsn         string
+	totalCount  *atomic.Int64
+	sourceCount *atomic.Int64
 }
 
 func (c *countingConnector) Connect(_ context.Context) (driver.Conn, error) {
@@ -543,8 +543,8 @@ func TestPreviewLogRule_BatchedSourceLookup(t *testing.T) {
 			wantMaxQueries:    1,
 		},
 		{
-			name:              "30 sources resolved in one query without N+1",
-			seededSources:     func() []string {
+			name: "30 sources resolved in one query without N+1",
+			seededSources: func() []string {
 				out := make([]string, 30)
 				for i := 0; i < 30; i++ {
 					out[i] = fmt.Sprintf("node-%02d", 30-i)

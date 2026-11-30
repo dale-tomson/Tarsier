@@ -27,7 +27,6 @@ type StarterTemplate struct {
 	Rule        alert.AlertRule `json:"rule"`
 }
 
-
 func (s *Server) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
 	defaultChannels := []string{"discord"}
 	if s.cfg.Notifiers.Email.Enabled && len(s.cfg.Notifiers.Email.To) > 0 {
