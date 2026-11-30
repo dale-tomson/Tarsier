@@ -2026,7 +2026,7 @@ v-text="ctxEntry.level.toUpperCase()">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.5rem;">
                       <div>
                         <span class="wizard-section-title">Live Dry Run</span>
-                        <small class="wizard-section-hint" style="display:block;">Automatically evaluates current telemetry (60s timeout).</small>
+                        <small class="wizard-section-hint" style="display:block;">Automatically evaluates current telemetry (15s timeout).</small>
                       </div>
                       <button type="button" class="outline secondary" :disabled="alertsView.previewLoading" @click="alertsView.runPreview()" style="margin:0;width:auto;padding:0.3rem 0.75rem;font-size:0.82rem;">
                         Re-run Dry Run
@@ -2039,7 +2039,7 @@ v-text="ctxEntry.level.toUpperCase()">
                         <span class="wizard-spinner" aria-hidden="true"></span>
                         <div>
                           <strong>Running live dry-run evaluation...</strong>
-                          <small style="display:block;color:var(--pico-muted-color);">Checking live telemetry and matching targets (timeout: 60s)</small>
+                          <small style="display:block;color:var(--pico-muted-color);">Checking live telemetry and matching targets (timeout: 15s)</small>
                         </div>
                       </div>
                     </div>
@@ -2048,7 +2048,7 @@ v-text="ctxEntry.level.toUpperCase()">
                     <div v-else-if="alertsView.previewError" class="preview-box preview-error" role="alert">
                       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
                         <strong>Dry-Run Result:</strong>
-                        <span class="badge badge-critical" v-text="alertsView.previewTimedOut ? 'TIMED OUT (60s)' : 'EVALUATION ERROR'"></span>
+                        <span class="badge badge-critical" v-text="alertsView.previewTimedOut ? 'TIMED OUT (15s)' : 'EVALUATION ERROR'"></span>
                       </div>
                       <p style="margin:0;font-size:0.88rem;" v-text="alertsView.previewError"></p>
                     </div>

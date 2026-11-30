@@ -1,7 +1,7 @@
 (function() {
   'use strict';
 
-  const DRY_RUN_TIMEOUT_MS = 60000;
+  const DRY_RUN_TIMEOUT_MS = 15000;
 
   function fmtTime(v) {
     if (!v) return '--';
@@ -329,11 +329,24 @@
           if (this.historyState) u += `&state=${encodeURIComponent(this.historyState)}`;
           if (append && this.historyEvents.length) {
             const last = this.historyEvents[this.historyEvents.length - 1];
-            if (last && last.started) u += `&cursor=${last.started}`;
+            if (last && last.created_at && last.id) {
+              const sec = Math.floor(Date.parse(last.created_at) / 1000);
+              if (Number.isFinite(sec) && sec > 0) {
+                u += `&cursor=${encodeURIComponent(sec + ':' + last.id)}`;
+              }
+            } else if (last && last.started) {
+              u += `&cursor=${encodeURIComponent(String(last.started))}`;
+            }
           }
           const d = await store.apiFetch(u);
           const list = Array.isArray(d) ? d : [];
-          this.historyEvents = append ? this.historyEvents.concat(list) : list;
+          if (append) {
+            const seen = new Set(this.historyEvents.map(ev => ev.id));
+            const unique = list.filter(ev => ev && !seen.has(ev.id));
+            this.historyEvents = this.historyEvents.concat(unique);
+          } else {
+            this.historyEvents = list;
+          }
           this.historyHasMore = list.length >= this.historyLimit;
         } catch (_) {
         } finally {
@@ -1127,8 +1140,14 @@
 
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            const errMsg = (data && data.error && data.error.message) || ('Preview failed (HTTP ' + res.status + ')');
-            this.previewError = errMsg;
+            if (previewAbortController === controller) {
+              const errCode = data && data.error && data.error.code;
+              if (res.status === 504 || errCode === 'preview_timeout') {
+                this.previewTimedOut = true;
+              }
+              const errMsg = (data && data.error && data.error.message) || ('Preview failed (HTTP ' + res.status + ')');
+              this.previewError = errMsg;
+            }
             return;
           }
 
@@ -1138,7 +1157,7 @@
         } catch (err) {
           if (timedOut) {
             this.previewTimedOut = true;
-            this.previewError = 'Dry-run evaluation timed out after 60s. Live evaluation could not complete in time.';
+            this.previewError = 'Dry-run evaluation timed out after 15s. Live evaluation could not complete in time.';
           } else if (err && err.name === 'AbortError') {
             return;
           } else {
