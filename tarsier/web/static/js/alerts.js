@@ -87,6 +87,58 @@
     return ['cpu_pct', 'mem_used_pct', 'mem_pct', 'disk_used_pct', 'net_rx_bps', 'load_1m'].includes(metricName);
   }
 
+  // Metric-target compatibility table. Unknown/custom metrics are treated as scope 'any'.
+  const METRIC_COMPAT = {
+    cpu_pct:          { scope: 'shared' },
+    mem_used_pct:     { scope: 'host', containerEquivalent: 'mem_pct' },
+    mem_pct:          { scope: 'container', hostEquivalent: 'mem_used_pct' },
+    mem_used:         { scope: 'shared' },
+    mem_total:        { scope: 'host' },
+    mem_available:    { scope: 'host' },
+    mem_cached:       { scope: 'host' },
+    mem_limit:        { scope: 'container' },
+    swap_total:       { scope: 'host' },
+    swap_used:        { scope: 'host' },
+    disk_used_pct:    { scope: 'disk' },
+    disk_total_bytes: { scope: 'disk' },
+    disk_avail_bytes: { scope: 'disk' },
+    disk_used_bytes:  { scope: 'disk' },
+    disk_read_bps:    { scope: 'disk' },
+    disk_write_bps:   { scope: 'disk' },
+    blk_read_bps:     { scope: 'container' },
+    blk_write_bps:    { scope: 'container' },
+    net_rx_bps:       { scope: 'shared' },
+    net_tx_bps:       { scope: 'shared' },
+    load_1m:          { scope: 'host' },
+    load_5m:          { scope: 'host' },
+    load_15m:         { scope: 'host' }
+  };
+
+  function classifyTarget(target, targetMode, availableContainers) {
+    const t = (target || '').trim();
+    if (t === '*') return 'wildcard';
+    if (t === 'host') return 'host';
+    if (t.startsWith('disk:')) return 'disk';
+    if (
+      t === 'container:*' ||
+      t.startsWith('container:') ||
+      (Array.isArray(availableContainers) && availableContainers.includes(t)) ||
+      targetMode === 'container' ||
+      targetMode === 'all_containers'
+    ) {
+      return 'container';
+    }
+    return 'custom';
+  }
+
+  function isMetricCompatibleWithTarget(metricName, targetKind) {
+    const spec = METRIC_COMPAT[normalizeMetricAlias(metricName)];
+    if (!spec) return true; // Custom metrics stay valid with any target.
+    if (targetKind === 'wildcard' || targetKind === 'custom') return true;
+    if (spec.scope === 'shared') return targetKind === 'host' || targetKind === 'container';
+    return spec.scope === targetKind;
+  }
+
   function defaultForm() {
     return {
       id: null,
@@ -126,6 +178,8 @@
     let timer = null;
     let previewAbortController = null;
     let channelAutoPrefilled = false;
+    let windowClickHandler = null;
+    let windowKeydownHandler = null;
 
     function abortInflightPreview() {
       if (previewAbortController) {
@@ -159,6 +213,11 @@
       targetMode: 'host',
       customMetricOpen: false,
       customNameEntered: false,
+      customTargetEntered: false,
+      customMetricEntered: false,
+      customForSecEntered: false,
+      customThresholdEntered: false,
+      hasDraft: false,
       stepError: '',
 
       metricDropdownOpen: false,
@@ -180,20 +239,47 @@
         this.fetchContainers();
         this.fetchChannelStatus();
         this.startTimer();
-        window.addEventListener('click', (e) => {
-          if (!e.target.closest('.searchable-metric-wrap')) {
-            this.metricDropdownOpen = false;
-          }
-          if (!e.target.closest('.searchable-target-wrap')) {
-            this.targetDropdownOpen = false;
-          }
-        });
+        if (!windowClickHandler) {
+          windowClickHandler = (e) => {
+            if (!e.target.closest('.searchable-metric-wrap')) {
+              this.metricDropdownOpen = false;
+            }
+            if (!e.target.closest('.searchable-target-wrap')) {
+              this.targetDropdownOpen = false;
+            }
+          };
+          window.addEventListener('click', windowClickHandler);
+        }
+        if (!windowKeydownHandler) {
+          windowKeydownHandler = (e) => {
+            if (e.key === 'Escape' && this.modalOpen) {
+              if (this.metricDropdownOpen) {
+                this.metricDropdownOpen = false;
+                return;
+              }
+              if (this.targetDropdownOpen) {
+                this.targetDropdownOpen = false;
+                return;
+              }
+              this.dismissModal();
+            }
+          };
+          window.addEventListener('keydown', windowKeydownHandler);
+        }
       },
 
       unmounted() {
         if (timer) {
           clearInterval(timer);
           timer = null;
+        }
+        if (windowClickHandler) {
+          window.removeEventListener('click', windowClickHandler);
+          windowClickHandler = null;
+        }
+        if (windowKeydownHandler) {
+          window.removeEventListener('keydown', windowKeydownHandler);
+          windowKeydownHandler = null;
         }
         abortInflightPreview();
       },
@@ -309,21 +395,78 @@
         return 'custom';
       },
 
+      syncCompatibility(changedBy, prevKind) {
+        const f = this.ruleForm;
+        const targetKind = classifyTarget(f.target, this.targetMode, this.availableContainers);
+
+        if (changedBy === 'kind') {
+          if (f.kind === 'container' && (targetKind === 'host' || targetKind === 'disk') && !this.customTargetEntered) {
+            this.targetMode = 'all_containers';
+            f.target = 'container:*';
+          }
+          if (!this.isEditing && !this.customForSecEntered) {
+            if (f.kind === 'log' && Number(f.for_sec) === 30) {
+              f.for_sec = 0;
+            } else if (prevKind === 'log' && f.kind !== 'log' && Number(f.for_sec) === 0) {
+              f.for_sec = 30;
+            }
+          }
+          return;
+        }
+
+        if (f.kind !== 'metric') return;
+
+        const normMetric = normalizeMetricAlias(f.metricName);
+        const spec = METRIC_COMPAT[normMetric];
+
+        if (changedBy === 'metric') {
+          if (!isMetricCompatibleWithTarget(normMetric, targetKind) && !this.customTargetEntered) {
+            if (spec && spec.scope === 'disk') {
+              this.targetMode = 'custom';
+              f.target = 'disk:*';
+            } else if (spec && spec.scope === 'container') {
+              this.targetMode = 'all_containers';
+              f.target = 'container:*';
+            } else {
+              this.targetMode = 'host';
+              f.target = 'host';
+            }
+          }
+          return;
+        }
+
+        if (changedBy === 'target') {
+          if (this.customMetricEntered) return;
+          if (targetKind === 'host' && spec && spec.hostEquivalent) {
+            f.metricName = spec.hostEquivalent;
+            return;
+          }
+          if (targetKind === 'container' && spec && spec.containerEquivalent) {
+            f.metricName = spec.containerEquivalent;
+            return;
+          }
+          if (!isMetricCompatibleWithTarget(normMetric, targetKind)) {
+            const nextMetric = targetKind === 'disk' ? 'disk_used_pct' : 'cpu_pct';
+            if (f.metricName !== nextMetric) {
+              f.metricName = nextMetric;
+              if (!this.isEditing && !this.customThresholdEntered) {
+                f.metricThreshold = defaultThresholdFor(nextMetric);
+              }
+            }
+          }
+        }
+      },
+
       setKind(kind) {
         const prevKind = this.ruleForm.kind;
         this.stepError = '';
         this.ruleForm.kind = kind;
-        if (kind === 'container' && this.ruleForm.target === 'host') {
-          this.selectTargetMode('all_containers');
-        }
-        if (!this.isEditing) {
-          if (kind === 'log' && Number(this.ruleForm.for_sec) === 30) {
-            this.ruleForm.for_sec = 0;
-          } else if (prevKind === 'log' && kind !== 'log' && Number(this.ruleForm.for_sec) === 0) {
-            this.ruleForm.for_sec = 30;
-          }
-        }
+        this.syncCompatibility('kind', prevKind);
         this.syncDefaultNameIfAuto();
+      },
+
+      isCustomMetricActive() {
+        return this.customMetricOpen || !isPrimaryMetricName(this.ruleForm.metricName);
       },
 
       isMetricCardActive(cardKey) {
@@ -341,41 +484,21 @@
         this.stepError = '';
         this.ruleForm.kind = 'metric';
         this.customMetricOpen = false;
+        this.customMetricEntered = false;
         this.metricDropdownOpen = false;
         const prevMetric = this.ruleForm.metricName;
-        let nextMetric = prevMetric;
-
-        if (cardKey === 'cpu') {
-          nextMetric = 'cpu_pct';
-          if ((this.ruleForm.target || '').startsWith('disk:')) {
-            this.selectTargetMode('host');
-          }
-        } else if (cardKey === 'mem') {
-          nextMetric = this.isContainerTarget(this.ruleForm.target) || this.targetMode === 'container' || this.targetMode === 'all_containers'
-            ? 'mem_pct'
-            : 'mem_used_pct';
-          if ((this.ruleForm.target || '').startsWith('disk:')) {
-            this.selectTargetMode('host');
-          }
-        } else if (cardKey === 'disk') {
-          nextMetric = 'disk_used_pct';
-          if (!(this.ruleForm.target || '').startsWith('disk:') && this.ruleForm.target !== '*') {
-            this.targetMode = 'custom';
-            this.ruleForm.target = 'disk:*';
-          }
-        } else if (cardKey === 'net') {
-          nextMetric = 'net_rx_bps';
-          if ((this.ruleForm.target || '').startsWith('disk:')) {
-            this.selectTargetMode('host');
-          }
-        } else if (cardKey === 'load') {
-          nextMetric = 'load_1m';
-          this.targetMode = 'host';
-          this.ruleForm.target = 'host';
-        }
-
+        const targetKind = classifyTarget(this.ruleForm.target, this.targetMode, this.availableContainers);
+        const cardMetrics = {
+          cpu: 'cpu_pct',
+          mem: targetKind === 'container' ? 'mem_pct' : 'mem_used_pct',
+          disk: 'disk_used_pct',
+          net: 'net_rx_bps',
+          load: 'load_1m'
+        };
+        const nextMetric = cardMetrics[cardKey] || prevMetric;
         this.ruleForm.metricName = nextMetric;
-        if (!this.isEditing && prevMetric !== nextMetric) {
+        this.syncCompatibility('metric');
+        if (!this.isEditing && !this.customThresholdEntered && prevMetric !== nextMetric) {
           this.ruleForm.metricThreshold = defaultThresholdFor(nextMetric);
         }
         this.syncDefaultNameIfAuto();
@@ -393,10 +516,13 @@
         this.targetMode = mode;
 
         if (mode === 'host') {
+          this.customTargetEntered = false;
           this.setTarget('host');
         } else if (mode === 'all_containers') {
+          this.customTargetEntered = false;
           this.setTarget('container:*');
         } else if (mode === 'container') {
+          this.customTargetEntered = false;
           const cur = (this.ruleForm.target || '').trim();
           const curStripped = cur.startsWith('container:') ? cur.slice('container:'.length) : cur;
           if (this.availableContainers.includes(curStripped)) {
@@ -405,11 +531,14 @@
             this.setTarget(this.availableContainers[0]);
           } else {
             this.ruleForm.target = '';
+            this.syncCompatibility('target');
           }
         } else if (mode === 'custom') {
+          this.customTargetEntered = true;
           if (!this.ruleForm.target || this.ruleForm.target === 'host' || this.ruleForm.target === 'container:*') {
             this.ruleForm.target = this.ruleForm.metricName === 'disk_used_pct' ? 'disk:*' : '*';
           }
+          this.syncCompatibility('target');
         }
         this.syncDefaultNameIfAuto();
       },
@@ -417,20 +546,29 @@
       setTarget(t) {
         this.stepError = '';
         this.ruleForm.target = t;
-        if (t === 'host') {
-          if (this.ruleForm.metricName === 'mem_pct') {
-            this.ruleForm.metricName = 'mem_used_pct';
-          }
-        } else if (t && (t.startsWith('container:') || this.availableContainers.includes(t))) {
-          if (this.ruleForm.metricName === 'mem_used_pct') {
-            this.ruleForm.metricName = 'mem_pct';
-          } else if (this.ruleForm.metricName === 'disk_used_pct' || this.ruleForm.metricName === 'load_1m' || this.ruleForm.metricName === 'load_5m') {
-            this.ruleForm.metricName = 'cpu_pct';
-            if (!this.isEditing) {
-              this.ruleForm.metricThreshold = defaultThresholdFor('cpu_pct');
-            }
-          }
-        }
+        this.syncCompatibility('target');
+        this.syncDefaultNameIfAuto();
+      },
+
+      onTargetInput() {
+        this.stepError = '';
+        this.customTargetEntered = true;
+        this.syncDefaultNameIfAuto();
+      },
+
+      onThresholdInput() {
+        this.customThresholdEntered = true;
+        this.syncDefaultNameIfAuto();
+      },
+
+      onForSecInput() {
+        this.customForSecEntered = true;
+        this.syncDefaultNameIfAuto();
+      },
+
+      selectDurationPreset(sec) {
+        this.customForSecEntered = true;
+        this.ruleForm.for_sec = sec;
         this.syncDefaultNameIfAuto();
       },
 
@@ -473,24 +611,31 @@
         );
       },
 
+      hasExactMetricMatch() {
+        const q = (this.metricSearchQuery || '').trim().toLowerCase();
+        if (!q) return true;
+        return METRIC_OPTIONS.some(m => m.value.toLowerCase() === q);
+      },
+
       selectMetric(m) {
         if (!m) return;
         const prevMetric = this.ruleForm.metricName;
         this.ruleForm.metricName = m.value;
+        this.customMetricEntered = true;
         this.metricDropdownOpen = false;
         this.metricSearchQuery = '';
         this.customMetricOpen = !isPrimaryMetricName(m.value);
-        if (m.value === 'load_1m' || m.value === 'load_5m') {
-          this.targetMode = 'host';
-          this.ruleForm.target = 'host';
-        } else if (m.value === 'disk_used_pct' && !(this.ruleForm.target || '').startsWith('disk:') && this.ruleForm.target !== '*') {
-          this.targetMode = 'custom';
-          this.ruleForm.target = 'disk:*';
-        }
-        if (!this.isEditing && prevMetric !== m.value) {
+        this.syncCompatibility('metric');
+        if (!this.isEditing && !this.customThresholdEntered && prevMetric !== m.value) {
           this.ruleForm.metricThreshold = defaultThresholdFor(m.value);
         }
         this.syncDefaultNameIfAuto();
+      },
+
+      selectCustomMetric(rawName) {
+        const name = (rawName || '').trim();
+        if (!name) return;
+        this.selectMetric({ value: name, label: name, category: 'Custom', unit: '' });
       },
 
       allTargetOptions() {
@@ -539,6 +684,7 @@
       selectTarget(t) {
         if (!t) return;
         this.targetMode = this.inferTargetMode(t);
+        this.customTargetEntered = this.targetMode === 'custom';
         this.setTarget(t);
         this.targetDropdownOpen = false;
         this.targetSearchQuery = '';
@@ -747,11 +893,11 @@
           return `${this.currentMetric().label} (${f.metricName}) ${f.metricOp} ${f.metricThreshold}${unitStr}`;
         }
         if (f.kind === 'log') {
-          return `Pattern "${f.logPattern}"${f.logIsRegex ? ' (regex)' : ''} ≥ ${f.logThreshold} hits in ${f.logWindowSec}s`;
+          return `Pattern "${f.logPattern}"${f.logIsRegex ? ' (regex)' : ''} >= ${f.logThreshold} hits in ${f.logWindowSec}s`;
         }
         if (f.kind === 'container') {
           const evs = Object.keys(f.containerEvents).filter(k => f.containerEvents[k]).map(e => e.toUpperCase());
-          return `Events [${evs.join(', ')}] ≥ ${f.containerThreshold} in ${fmtDur(f.containerWindowSec)}`;
+          return `Events [${evs.join(', ')}] >= ${f.containerThreshold} in ${fmtDur(f.containerWindowSec)}`;
         }
         return '--';
       },
@@ -773,7 +919,7 @@
         return 'preview-clear';
       },
 
-      openCreateModal() {
+      resetWizardState() {
         abortInflightPreview();
         this.isEditing = false;
         this.wizardStep = 1;
@@ -781,6 +927,11 @@
         this.targetMode = 'host';
         this.customMetricOpen = false;
         this.customNameEntered = false;
+        this.customTargetEntered = false;
+        this.customMetricEntered = false;
+        this.customForSecEntered = false;
+        this.customThresholdEntered = false;
+        this.hasDraft = false;
         this.stepError = '';
         this.previewLoading = false;
         this.previewResult = null;
@@ -790,24 +941,39 @@
         this.targetDropdownOpen = false;
         channelAutoPrefilled = false;
         this.ruleForm = defaultForm();
+      },
+
+      openCreateModal() {
+        this.resetWizardState();
         this.fetchContainers();
         this.fetchChannelStatus();
         this.modalOpen = true;
       },
 
+      resumeDraft() {
+        if (!this.hasDraft || this.isEditing) {
+          this.openCreateModal();
+          return;
+        }
+        this.isEditing = false;
+        this.ruleForm.id = null;
+        this.stepError = '';
+        this.metricDropdownOpen = false;
+        this.targetDropdownOpen = false;
+        this.modalOpen = true;
+        if (this.wizardStep === 3) {
+          this.runPreview();
+        }
+      },
+
       openEditModal(rule) {
-        abortInflightPreview();
+        this.resetWizardState();
         this.isEditing = true;
         this.wizardStep = 1;
         this.maxStepReached = 3;
         this.customNameEntered = true;
-        this.stepError = '';
-        this.previewLoading = false;
-        this.previewResult = null;
-        this.previewError = '';
-        this.previewTimedOut = false;
-        this.metricDropdownOpen = false;
-        this.targetDropdownOpen = false;
+        this.customForSecEntered = true;
+        this.customThresholdEntered = true;
         channelAutoPrefilled = true;
         this.fetchContainers();
         this.fetchChannelStatus();
@@ -853,20 +1019,33 @@
 
         this.ruleForm = form;
         this.targetMode = this.inferTargetMode(form.target);
+        this.customTargetEntered = this.targetMode === 'custom';
         this.customMetricOpen = form.kind === 'metric' && !isPrimaryMetricName(form.metricName);
+        this.customMetricEntered = form.kind === 'metric' && !isPrimaryMetricName(form.metricName);
         this.modalOpen = true;
       },
 
-      closeModal() {
+      dismissModal() {
+        if (this.isEditing) {
+          this.cancelModal();
+          return;
+        }
         abortInflightPreview();
         this.modalOpen = false;
         this.previewLoading = false;
-        this.previewResult = null;
-        this.previewError = '';
-        this.previewTimedOut = false;
         this.stepError = '';
         this.metricDropdownOpen = false;
         this.targetDropdownOpen = false;
+        this.hasDraft = true;
+      },
+
+      cancelModal() {
+        this.resetWizardState();
+        this.modalOpen = false;
+      },
+
+      closeModal() {
+        this.cancelModal();
       },
 
       buildConditionJSON() {
@@ -1014,7 +1193,7 @@
             channels: chs,
             enabled: !!f.enabled
           };
-          if (this.isEditing) {
+          if (this.isEditing && f.id) {
             body.id = f.id;
             await store.apiFetch(`/api/v1/alerts/rules/${f.id}`, {
               method: 'PUT',
@@ -1022,6 +1201,7 @@
             });
             store.toast.show(`Rule "${body.name}" updated`, 'success');
           } else {
+            delete body.id;
             await store.apiFetch('/api/v1/alerts/rules', {
               method: 'POST',
               body
@@ -1096,8 +1276,12 @@
         } catch (_) {}
 
         this.customNameEntered = true;
+        this.customForSecEntered = true;
+        this.customThresholdEntered = true;
         this.targetMode = this.inferTargetMode(this.ruleForm.target);
+        this.customTargetEntered = this.targetMode === 'custom';
         this.customMetricOpen = this.ruleForm.kind === 'metric' && !isPrimaryMetricName(this.ruleForm.metricName);
+        this.customMetricEntered = this.ruleForm.kind === 'metric' && !isPrimaryMetricName(this.ruleForm.metricName);
         this.maxStepReached = 3;
         this.wizardStep = 3;
         store.toast.show(`Loaded template "${tmpl.name}"`, 'info');
@@ -1154,8 +1338,8 @@
         try {
           const c = JSON.parse(r.condition_json);
           if (r.kind === 'metric') return `${c.metric} ${c.operator} ${c.threshold}`;
-          if (r.kind === 'log') return `"${c.pattern}" ${c.is_regex ? '(regex) ' : ''}≥ ${c.threshold} in ${c.window_sec}s`;
-          if (r.kind === 'container') return `events:[${(c.events || []).join(',')}] (≥${c.threshold})`;
+          if (r.kind === 'log') return `"${c.pattern}" ${c.is_regex ? '(regex) ' : ''}>= ${c.threshold} in ${c.window_sec}s`;
+          if (r.kind === 'container') return `events:[${(c.events || []).join(',')}] (>=${c.threshold})`;
         } catch (_) {}
         return r.condition_json;
       },
