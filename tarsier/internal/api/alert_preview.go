@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -12,6 +13,11 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/alert"
 	"github.com/dale-tomson/Tarsier/internal/auth"
 	"github.com/dale-tomson/Tarsier/internal/logs"
+)
+
+const (
+	previewTimeout           = 10 * time.Second
+	maxPreviewMatchedTargets = 25
 )
 
 // RulePreviewRequest describes the parameters for live dry-run evaluation.
@@ -71,20 +77,32 @@ func (s *Server) handlePreviewRule(w http.ResponseWriter, r *http.Request) {
 		SampleLines:    []string{},
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), previewTimeout)
+	defer cancel()
+
 	switch compiled.Kind {
 	case "metric":
-		s.previewMetricRule(&resp, compiled)
+		s.previewMetricRule(ctx, &resp, compiled)
 	case "log":
-		s.previewLogRule(&resp, compiled)
+		s.previewLogRule(ctx, &resp, compiled)
 	case "container":
-		s.previewContainerRule(r.Context(), &resp, compiled)
+		s.previewContainerRule(ctx, &resp, compiled)
+	}
+
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			auth.WriteJSONError(w, http.StatusGatewayTimeout, "preview_timeout", "rule preview timed out")
+			return
+		}
+		auth.WriteJSONError(w, http.StatusRequestTimeout, "preview_canceled", "rule preview canceled")
+		return
 	}
 
 	auth.WriteJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.CompiledRule) {
-	if s.hotCache == nil || compiled.MetricCond == nil {
+func (s *Server) previewMetricRule(ctx context.Context, resp *RulePreviewResponse, compiled *alert.CompiledRule) {
+	if ctx.Err() != nil || s.hotCache == nil || compiled.MetricCond == nil {
 		return
 	}
 
@@ -96,6 +114,9 @@ func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.Co
 	} else {
 		seen := make(map[string]struct{})
 		for _, ent := range s.hotCache.EntitiesWithMetric(metric) {
+			if ctx.Err() != nil {
+				return
+			}
 			if compiled.MatchesTarget(ent) {
 				if _, ok := seen[ent]; !ok {
 					seen[ent] = struct{}{}
@@ -105,6 +126,9 @@ func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.Co
 		}
 		if metric != cond.Metric {
 			for _, ent := range s.hotCache.EntitiesWithMetric(cond.Metric) {
+				if ctx.Err() != nil {
+					return
+				}
 				if compiled.MatchesTarget(ent) {
 					if _, ok := seen[ent]; !ok {
 						seen[ent] = struct{}{}
@@ -123,7 +147,11 @@ func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.Co
 
 	nowSec := time.Now().UTC().Unix()
 	var liveTargetsCount int
+	var totalMatched int
 	for _, target := range targets {
+		if ctx.Err() != nil {
+			return
+		}
 		pt, ok := s.hotCache.GetLatest(target, metric)
 		if !ok && metric != cond.Metric {
 			pt, ok = s.hotCache.GetLatest(target, cond.Metric)
@@ -149,17 +177,28 @@ func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.Co
 
 		if breached {
 			resp.WouldFireNow = true
-			summary := fmt.Sprintf("%s %s is %.1f (%s %.1f)", target, metric, pt.Value, cond.Operator, cond.Threshold)
-			if compiled.ForSec > 0 {
-				summary = fmt.Sprintf("%s %s is %.1f (%s %.1f; requires %s sustained)",
-					target, metric, pt.Value, cond.Operator, cond.Threshold, alert.FormatDuration(compiled.ForSec))
+			totalMatched++
+			if len(resp.MatchedTargets) < maxPreviewMatchedTargets {
+				summary := fmt.Sprintf("%s %s is %.1f (%s %.1f)", target, metric, pt.Value, cond.Operator, cond.Threshold)
+				if compiled.ForSec > 0 {
+					summary = fmt.Sprintf("%s %s is %.1f (%s %.1f; requires %s sustained)",
+						target, metric, pt.Value, cond.Operator, cond.Threshold, alert.FormatDuration(compiled.ForSec))
+				}
+				resp.MatchedTargets = append(resp.MatchedTargets, MatchedTarget{
+					Target:  target,
+					Value:   pt.Value,
+					Summary: summary,
+				})
 			}
-			resp.MatchedTargets = append(resp.MatchedTargets, MatchedTarget{
-				Target:  target,
-				Value:   pt.Value,
-				Summary: summary,
-			})
 		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	if totalMatched > maxPreviewMatchedTargets {
+		resp.SampleLines = append(resp.SampleLines, fmt.Sprintf("Matched targets truncated: showing %d of %d matching targets.", maxPreviewMatchedTargets, totalMatched))
 	}
 
 	if liveTargetsCount == 0 && len(resp.SampleLines) == 0 {
@@ -167,34 +206,87 @@ func (s *Server) previewMetricRule(resp *RulePreviewResponse, compiled *alert.Co
 	}
 }
 
-func (s *Server) previewLogRule(resp *RulePreviewResponse, compiled *alert.CompiledRule) {
-	if s.tailCache == nil || compiled.LogCond == nil || s.configDB == nil {
+func (s *Server) previewLogRule(ctx context.Context, resp *RulePreviewResponse, compiled *alert.CompiledRule) {
+	if ctx.Err() != nil || s.tailCache == nil || compiled.LogCond == nil || s.configDB == nil {
 		return
 	}
 
+	sids := s.tailCache.SourceIDs()
+	if len(sids) == 0 {
+		return
+	}
+
+	type sourceIdentity struct {
+		kind string
+		name string
+	}
+	sources := make(map[int64]sourceIdentity, len(sids))
+	rows, err := s.configDB.QueryRO().QueryContext(ctx, "SELECT id, kind, name FROM source")
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		if ctx.Err() != nil {
+			_ = rows.Close()
+			return
+		}
+		var id int64
+		var kind, name string
+		if scanErr := rows.Scan(&id, &kind, &name); scanErr == nil {
+			sources[id] = sourceIdentity{kind: kind, name: name}
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil || ctx.Err() != nil {
+		return
+	}
+
+	type matchedSource struct {
+		id         int64
+		targetName string
+	}
+	matchedSources := make([]matchedSource, 0, len(sids))
+	for _, sid := range sids {
+		if ctx.Err() != nil {
+			return
+		}
+		src, ok := sources[sid]
+		if !ok {
+			continue
+		}
+		targetName := src.kind + ":" + src.name
+		if !compiled.MatchesTarget(targetName) && !compiled.MatchesTarget(src.name) {
+			continue
+		}
+		matchedSources = append(matchedSources, matchedSource{
+			id:         sid,
+			targetName: targetName,
+		})
+	}
+	sort.Slice(matchedSources, func(i, j int) bool {
+		if matchedSources[i].targetName != matchedSources[j].targetName {
+			return matchedSources[i].targetName < matchedSources[j].targetName
+		}
+		return matchedSources[i].id < matchedSources[j].id
+	})
+
 	cond := compiled.LogCond
 	totalMatches := 0
+	totalMatchedTargets := 0
 	nowNano := time.Now().UTC().UnixNano()
 	windowCutoffNano := nowNano - int64(cond.WindowSec)*int64(time.Second)
 
-	sids := s.tailCache.SourceIDs()
-	sort.Slice(sids, func(i, j int) bool { return sids[i] < sids[j] })
-
-	for _, sid := range sids {
-		// Resolve source target identity from config.db
-		var kind, name string
-		err := s.configDB.RO.QueryRow("SELECT kind, name FROM source WHERE id = ?", sid).Scan(&kind, &name)
-		if err != nil {
-			continue
+	for _, src := range matchedSources {
+		if ctx.Err() != nil {
+			return
 		}
-		targetName := kind + ":" + name
-		if !compiled.MatchesTarget(targetName) && !compiled.MatchesTarget(name) {
-			continue
-		}
-
-		res := s.tailCache.QueryTail(logs.TailQuery{SourceID: sid, Limit: 200})
+		res := s.tailCache.QueryTail(logs.TailQuery{SourceID: src.id, Limit: 200})
 		windowHits := 0
 		for _, entry := range res.Entries {
+			if ctx.Err() != nil {
+				return
+			}
 			if cond.MinLevel > 0 && uint8(entry.Level) < cond.MinLevel {
 				continue
 			}
@@ -216,24 +308,34 @@ func (s *Server) previewLogRule(resp *RulePreviewResponse, compiled *alert.Compi
 
 		if windowHits >= cond.Threshold {
 			resp.WouldFireNow = true
-			summary := fmt.Sprintf("%s matched %q %d times in last %ds (threshold: %d)",
-				targetName, cond.Pattern, windowHits, cond.WindowSec, cond.Threshold)
-			if compiled.ForSec > 0 {
-				summary += fmt.Sprintf("; requires %s sustained", alert.FormatDuration(compiled.ForSec))
+			totalMatchedTargets++
+			if len(resp.MatchedTargets) < maxPreviewMatchedTargets {
+				summary := fmt.Sprintf("%s matched %q %d times in last %ds (threshold: %d)",
+					src.targetName, cond.Pattern, windowHits, cond.WindowSec, cond.Threshold)
+				if compiled.ForSec > 0 {
+					summary += fmt.Sprintf("; requires %s sustained", alert.FormatDuration(compiled.ForSec))
+				}
+				resp.MatchedTargets = append(resp.MatchedTargets, MatchedTarget{
+					Target:  src.targetName,
+					Value:   float64(windowHits),
+					Summary: summary,
+				})
 			}
-			resp.MatchedTargets = append(resp.MatchedTargets, MatchedTarget{
-				Target:  targetName,
-				Value:   float64(windowHits),
-				Summary: summary,
-			})
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
+
 	resp.RecentMatches24h = totalMatches
+	if totalMatchedTargets > maxPreviewMatchedTargets {
+		resp.SampleLines = append(resp.SampleLines, fmt.Sprintf("Matched targets truncated: showing %d of %d matching targets.", maxPreviewMatchedTargets, totalMatchedTargets))
+	}
 }
 
 func (s *Server) previewContainerRule(ctx context.Context, resp *RulePreviewResponse, compiled *alert.CompiledRule) {
-	if s.configDB == nil || compiled.ContainerCond == nil {
+	if ctx.Err() != nil || s.configDB == nil || compiled.ContainerCond == nil {
 		return
 	}
 
@@ -257,6 +359,9 @@ func (s *Server) previewContainerRule(ctx context.Context, resp *RulePreviewResp
 
 	matchedCount := 0
 	for rows.Next() {
+		if ctx.Err() != nil {
+			return
+		}
 		var evType, detail, name string
 		if err := rows.Scan(&evType, &detail, &name); err == nil {
 			target := "container:" + name
@@ -269,6 +374,9 @@ func (s *Server) previewContainerRule(ctx context.Context, resp *RulePreviewResp
 				}
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	resp.RecentMatches24h = matchedCount
 	if matchedCount >= cond.Threshold {
