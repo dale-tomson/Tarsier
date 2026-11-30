@@ -22,6 +22,19 @@
     return `${Math.floor(s / 3600)}h` + (Math.floor((s % 3600) / 60) ? ` ${Math.floor((s % 3600) / 60)}m` : '');
   }
 
+  function fmtCooldown(s) {
+    if (s != null && !isNaN(s) && Number(s) === 0) return 'No repeats';
+    return fmtDur(s);
+  }
+
+  function parseNonNegInt(val, fallback) {
+    if (val === '' || val === null || val === undefined || typeof val === 'boolean') {
+      return fallback;
+    }
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+  }
+
   const METRIC_OPTIONS = [
     { id: 'c-cpu', category: 'Container', label: 'Container CPU Usage (%)', value: 'cpu_pct', unit: '%' },
     { id: 'c-mem', category: 'Container', label: 'Container Memory Usage (%)', value: 'mem_pct', unit: '%' },
@@ -93,6 +106,7 @@
       metricThreshold: 85,
       logPattern: '',
       logIsRegex: false,
+      logIgnoreCase: false,
       logThreshold: 5,
       logWindowSec: 60,
       logMinLevel: 5,
@@ -567,9 +581,15 @@
             return 'Select at least one container lifecycle event.';
           }
         }
-        const forSec = parseInt(f.for_sec, 10);
-        if (isNaN(forSec) || forSec < 0 || forSec > 86400) {
+        const forVal = (f.for_sec === '' || f.for_sec === null || f.for_sec === undefined) ? 0 : Number(f.for_sec);
+        if (!Number.isFinite(forVal) || forVal < 0 || forVal > 86400) {
           return 'Sustained duration must be between 0 and 86400 seconds.';
+        }
+        if (f.cooldown_sec !== '' && f.cooldown_sec !== null && f.cooldown_sec !== undefined) {
+          const cdVal = Number(f.cooldown_sec);
+          if (!Number.isFinite(cdVal) || cdVal < 0 || cdVal > 604800) {
+            return 'Cooldown must be between 0 and 604800 seconds.';
+          }
         }
         if (!this.selectedChannels().length) {
           return 'Select at least one notification channel (Email or Discord).';
@@ -817,6 +837,7 @@
           } else if (rule.kind === 'log') {
             form.logPattern = c.pattern || '';
             form.logIsRegex = !!c.is_regex;
+            form.logIgnoreCase = !!c.ignore_case;
             form.logThreshold = c.threshold || 5;
             form.logWindowSec = c.window_sec || 60;
             form.logMinLevel = c.min_level != null ? c.min_level : 5;
@@ -862,6 +883,7 @@
           return JSON.stringify({
             pattern: f.logPattern,
             is_regex: !!f.logIsRegex,
+            ignore_case: !!f.logIgnoreCase,
             threshold: parseInt(f.logThreshold, 10) || 1,
             window_sec: parseInt(f.logWindowSec, 10) || 60,
             min_level: parseInt(f.logMinLevel, 10) || 0
@@ -911,7 +933,7 @@
               target: this.ruleForm.target.trim(),
               severity: this.ruleForm.severity,
               condition_json: this.buildConditionJSON(),
-              for_sec: parseInt(this.ruleForm.for_sec, 10) || 0,
+              for_sec: parseNonNegInt(this.ruleForm.for_sec, 0),
               channels: this.selectedChannels()
             })
           });
@@ -987,8 +1009,8 @@
             target: f.target.trim(),
             severity: f.severity,
             condition_json: this.buildConditionJSON(),
-            for_sec: parseInt(f.for_sec, 10) || 0,
-            cooldown_sec: parseInt(f.cooldown_sec, 10) || 300,
+            for_sec: parseNonNegInt(f.for_sec, 0),
+            cooldown_sec: parseNonNegInt(f.cooldown_sec, 300),
             channels: chs,
             enabled: !!f.enabled
           };
@@ -1059,6 +1081,7 @@
           } else if (r.kind === 'log') {
             this.ruleForm.logPattern = c.pattern || '';
             this.ruleForm.logIsRegex = !!c.is_regex;
+            this.ruleForm.logIgnoreCase = !!c.ignore_case;
             this.ruleForm.logThreshold = c.threshold || 5;
             this.ruleForm.logWindowSec = c.window_sec || 60;
             this.ruleForm.logMinLevel = c.min_level != null ? c.min_level : 5;
@@ -1138,7 +1161,8 @@
       },
 
       formatTime: fmtTime,
-      formatDuration: fmtDur
+      formatDuration: fmtDur,
+      formatCooldown: fmtCooldown
     };
   }
 

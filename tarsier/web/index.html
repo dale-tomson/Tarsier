@@ -1416,7 +1416,7 @@ v-text="ctxEntry.level.toUpperCase()">
                     </td>
                     <td v-text="alertsView.formatDuration(r.for_sec)">
                     </td>
-                    <td v-text="alertsView.formatDuration(r.cooldown_sec)">
+                    <td v-text="alertsView.formatCooldown(r.cooldown_sec)">
                     </td>
                     <td>
                       <small v-text="(r.channels || []).join(', ')">
@@ -1832,11 +1832,17 @@ v-text="ctxEntry.level.toUpperCase()">
                       Match Pattern *
                       <input type="text" v-model="alertsView.ruleForm.logPattern" @input="alertsView.syncDefaultNameIfAuto()" placeholder="e.g. panic: runtime error"/>
                     </label>
-                    <div class="grid">
-                      <label style="display:flex;align-items:center;gap:0.5rem;padding-top:1.5rem;">
+                    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-bottom:0.75rem;">
+                      <label style="display:flex;align-items:center;gap:0.5rem;margin:0;">
                         <input type="checkbox" v-model="alertsView.ruleForm.logIsRegex" style="margin:0;"/>
                         <span>Use Regular Expression</span>
                       </label>
+                      <label style="display:flex;align-items:center;gap:0.5rem;margin:0;">
+                        <input type="checkbox" v-model="alertsView.ruleForm.logIgnoreCase" style="margin:0;"/>
+                        <span>Case-insensitive match</span>
+                      </label>
+                    </div>
+                    <div class="grid">
                       <label>
                         Minimum Level
                         <select v-model.number="alertsView.ruleForm.logMinLevel">
@@ -2082,7 +2088,7 @@ v-text="ctxEntry.level.toUpperCase()">
                         <span class="summary-k">Duration</span>
                         <span class="summary-v">
                           <span v-text="alertsView.formatDuration(alertsView.ruleForm.for_sec)"></span>
-                          <small style="color:var(--pico-muted-color);" v-text="' (Cooldown: ' + alertsView.formatDuration(alertsView.ruleForm.cooldown_sec) + ')'"></small>
+                          <small style="color:var(--pico-muted-color);" v-text="' (Cooldown: ' + alertsView.formatCooldown(alertsView.ruleForm.cooldown_sec) + ')'"></small>
                         </span>
                       </div>
                       <div class="summary-kv">
