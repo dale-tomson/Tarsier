@@ -782,3 +782,143 @@ func TestHandleLogsQuery_LimitAndCursor(t *testing.T) {
 		})
 	}
 }
+
+func TestLogsAPI_SourcesListFiltersDestroyedAndExpiredContainers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 16, 14, 0, 0, 0, time.UTC)
+	nowUnix := now.Unix()
+	clock := &mockClock{now: now}
+
+	tmpDir := t.TempDir()
+	tailCache := logs.NewTailCache(10, 300)
+	engine, err := logs.NewLogQueryEngine(logs.LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: tailCache,
+	})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	srv, store, cookie := setupMetricsTestServer(t, clock)
+	srv.logEngine = engine
+	srv.tailCache = tailCache
+	defer store.Close()
+
+	var destroyedSrcID int64
+	err = store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(txCtx, `
+			INSERT INTO source (kind, name, host_id, first_seen, last_seen)
+			VALUES
+				('container', 'web-running', 1, ?, ?),
+				('container', 'job-recent-exited', 1, ?, ?),
+				('container', 'job-expired-exited', 1, ?, ?),
+				('container', 'job-destroyed', 1, ?, ?),
+				('container', 'orphan-container', 1, ?, ?),
+				('file', 'app.log', 1, ?, ?);
+
+			INSERT INTO container (id, name, image, first_seen, last_seen, last_status, restart_count)
+			VALUES
+				('cid-run', '/web-running', 'nginx:alpine', ?, ?, 'running', 0),
+				('cid-rec', 'job-recent-exited', 'alpine:3.18', ?, ?, 'exited', 0),
+				('cid-exp', 'job-expired-exited', 'alpine:3.18', ?, ?, 'exited', 0),
+				('cid-des', 'job-destroyed', 'alpine:3.18', ?, ?, 'destroyed', 0);
+		`,
+			nowUnix-3600, nowUnix-60,
+			nowUnix-3*3600, nowUnix-2*3600,
+			nowUnix-10*3600, nowUnix-7*3600,
+			nowUnix-120, nowUnix-10,
+			nowUnix-10*3600, nowUnix-8*3600,
+			nowUnix-30*24*3600, nowUnix-10,
+			nowUnix-3600, nowUnix-60,
+			nowUnix-3*3600, nowUnix-2*3600,
+			nowUnix-10*3600, nowUnix-7*3600,
+			nowUnix-120, nowUnix-10,
+		)
+		if err != nil {
+			return err
+		}
+
+		return tx.QueryRowContext(txCtx, `SELECT id FROM source WHERE kind = 'container' AND name = 'job-destroyed';`).Scan(&destroyedSrcID)
+	})
+	if err != nil {
+		t.Fatalf("seed sources and containers failed: %v", err)
+	}
+
+	// Push a historical log line for the destroyed container source to confirm resolveSource still works
+	tailCache.Push(model.LogEntry{
+		Timestamp:       now.Add(-30 * time.Second),
+		TimestampSource: model.TimestampSourceLine,
+		SourceID:        fmt.Sprintf("%d", destroyedSrcID),
+		Level:           model.LevelInfo,
+		LevelSource:     model.LevelSourceStructured,
+		Stream:          model.StreamStdout,
+		Message:         []byte("final shutdown log"),
+	})
+
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	client := ts.Client()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/sources", nil)
+	req.AddCookie(cookie)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/sources failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	var sourcesRes SourcesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&sourcesRes); err != nil {
+		t.Fatalf("decode sources response failed: %v", err)
+	}
+
+	got := make(map[string]SourceItem)
+	for _, s := range sourcesRes.Sources {
+		got[s.Kind+":"+s.Name] = s
+	}
+
+	if len(sourcesRes.Sources) != 3 {
+		t.Fatalf("expected 3 sources (web-running, job-recent-exited, app.log), got %d: %+v", len(sourcesRes.Sources), sourcesRes.Sources)
+	}
+
+	if item, ok := got["container:web-running"]; !ok || item.Status != "running" {
+		t.Errorf("expected container:web-running with status 'running', got %+v (present=%v)", item, ok)
+	}
+	if item, ok := got["container:job-recent-exited"]; !ok || item.Status != "exited" {
+		t.Errorf("expected container:job-recent-exited with status 'exited', got %+v (present=%v)", item, ok)
+	}
+	if _, ok := got["file:app.log"]; !ok {
+		t.Errorf("expected file:app.log to always be returned")
+	}
+
+	for _, excluded := range []string{"container:job-expired-exited", "container:job-destroyed", "container:orphan-container"} {
+		if _, ok := got[excluded]; ok {
+			t.Errorf("expected %s to be excluded from /api/v1/sources", excluded)
+		}
+	}
+
+	// Direct /api/v1/logs query for the destroyed container source still resolves via resolveSource
+	reqLogs, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/logs?source=container:job-destroyed", nil)
+	reqLogs.AddCookie(cookie)
+	respLogs, err := client.Do(reqLogs)
+	if err != nil {
+		t.Fatalf("GET /api/v1/logs failed: %v", err)
+	}
+	defer respLogs.Body.Close()
+
+	if respLogs.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for historical logs on destroyed source, got %d", respLogs.StatusCode)
+	}
+
+	var logsRes LogsQueryResponse
+	if err := json.NewDecoder(respLogs.Body).Decode(&logsRes); err != nil {
+		t.Fatalf("decode logs response failed: %v", err)
+	}
+	if len(logsRes.Entries) != 1 || logsRes.Entries[0].Line != "final shutdown log" {
+		t.Errorf("expected historical log line for destroyed source, got %+v", logsRes.Entries)
+	}
+}

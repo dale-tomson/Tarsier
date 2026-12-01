@@ -107,7 +107,7 @@ func computeContainerHealth(state string, restartCount int) string {
 }
 
 func (s *Server) containersExitedHorizonSec() int64 {
-	const defaultSec int64 = 24 * 3600
+	const defaultSec int64 = 6 * 3600
 	if s.cfg != nil && s.cfg.Retention.ContainersExited != "" {
 		if d, err := config.ParseDuration(s.cfg.Retention.ContainersExited); err == nil && d > 0 {
 			return int64(d.Seconds())
@@ -173,7 +173,8 @@ func (s *Server) queryContainersList(ctx context.Context) (*ContainersListRespon
 			               id DESC
 			       ) as rn
 			FROM container
-			WHERE NOT (last_status IN ('exited', 'dead', 'destroyed') AND last_seen < ?)
+			WHERE last_status != 'destroyed'
+			  AND NOT (last_status IN ('exited', 'dead') AND last_seen < ?)
 		)
 		SELECT id, name, image, first_seen, last_seen, last_status, restart_count
 		FROM ranked
@@ -353,7 +354,8 @@ func (s *Server) queryContainerDetail(ctx context.Context, name string, days int
 		SELECT id, name, image, first_seen, last_seen, last_status, restart_count
 		FROM container
 		WHERE (name = ? OR name = ('/' || ?) OR TRIM(name, '/') = ?)
-		  AND NOT (last_status IN ('exited', 'dead', 'destroyed') AND last_seen < ?)
+		  AND last_status != 'destroyed'
+		  AND NOT (last_status IN ('exited', 'dead') AND last_seen < ?)
 		ORDER BY
 		  CASE
 		    WHEN last_status = 'running' THEN 1

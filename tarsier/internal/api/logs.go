@@ -70,18 +70,29 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 	sources := make([]SourceItem, 0)
 
 	if s.configDB != nil {
+		cutoffTS := s.clock.Now().Unix() - s.containersExitedHorizonSec()
 		rows, err := s.configDB.RO.QueryContext(r.Context(),
 			`SELECT s.id, s.kind, s.name, s.last_seen, COALESCE(c.last_status, '') AS status
 			 FROM source s
 			 LEFT JOIN (
-				 SELECT name, last_status,
+				 SELECT TRIM(name, '/') AS norm_name, last_status, last_seen,
 				        ROW_NUMBER() OVER (
-				            PARTITION BY name 
-				            ORDER BY CASE WHEN last_status = 'running' THEN 1 ELSE 2 END, last_seen DESC
-				        ) as rn
+				            PARTITION BY TRIM(name, '/')
+				            ORDER BY CASE
+				                WHEN last_status = 'running' THEN 1
+				                WHEN last_status = 'restarting' THEN 2
+				                ELSE 3
+				            END,
+				            last_seen DESC,
+				            first_seen DESC,
+				            id DESC
+				        ) AS rn
 				 FROM container
-			 ) c ON s.kind = 'container' AND (s.name = c.name OR s.name = TRIM(c.name, '/') OR ('/' || s.name) = c.name) AND c.rn = 1
-			 ORDER BY s.kind ASC, s.name ASC`)
+				 WHERE last_status != 'destroyed'
+				   AND NOT (last_status IN ('exited', 'dead') AND last_seen < ?)
+			 ) c ON s.kind = 'container' AND TRIM(s.name, '/') = c.norm_name AND c.rn = 1
+			 WHERE s.kind != 'container' OR c.norm_name IS NOT NULL
+			 ORDER BY s.kind ASC, s.name ASC`, cutoffTS)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {

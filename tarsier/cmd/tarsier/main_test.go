@@ -2,11 +2,17 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/alert"
 	"github.com/dale-tomson/Tarsier/internal/db"
+	"github.com/dale-tomson/Tarsier/internal/docker"
 )
 
 func TestParseDurationOrDefault(t *testing.T) {
@@ -98,5 +104,87 @@ func TestReloadAlertingOnSIGHUP_ResetsSourceResolver(t *testing.T) {
 
 	if got := resolver.ResolveSource("1"); got != "container:api-v2" {
 		t.Fatalf("ResolveSource after SIGHUP reload = %q; want %q", got, "container:api-v2")
+	}
+}
+
+func TestParseContainersExitedRetention(t *testing.T) {
+	tests := []struct {
+		name     string
+		val      string
+		expected time.Duration
+	}{
+		{name: "default when empty", val: "", expected: 6 * time.Hour},
+		{name: "hours duration", val: "12h", expected: 12 * time.Hour},
+		{name: "days duration", val: "7d", expected: 7 * 24 * time.Hour},
+		{name: "zero falls back to 6h", val: "0s", expected: 6 * time.Hour},
+		{name: "negative falls back to 6h", val: "-1h", expected: 6 * time.Hour},
+		{name: "invalid falls back to 6h", val: "invalid", expected: 6 * time.Hour},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseContainersExitedRetention(tc.val); got != tc.expected {
+				t.Errorf("parseContainersExitedRetention(%q) = %v; want %v", tc.val, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestReconcileDockerContainers_MarksAbsentDestroyed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	if err := docker.SyncContainers(ctx, store.Config, []docker.ContainerInfo{
+		{ID: "c-keep", Name: "web", Image: "nginx:alpine", State: "running"},
+		{ID: "c-gone", Name: "ephemeral", Image: "alpine", State: "running"},
+	}, 50, 6*time.Hour); err != nil {
+		t.Fatalf("seed SyncContainers: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("all") != "1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"Id":"c-keep","Names":["/web"],"Image":"nginx:alpine","State":"running"}]`))
+	})
+
+	socketPath := filepath.Join("/tmp", fmt.Sprintf("td-boot-%d.sock", time.Now().UnixNano()))
+	_ = os.Remove(socketPath)
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+	})
+
+	client := docker.NewClient(socketPath)
+	reconcileDockerContainers(ctx, client, store.Config, 50, 6*time.Hour)
+
+	var keepStatus, goneStatus string
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c-keep'`).Scan(&keepStatus); err != nil {
+		t.Fatalf("query c-keep: %v", err)
+	}
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c-gone'`).Scan(&goneStatus); err != nil {
+		t.Fatalf("query c-gone: %v", err)
+	}
+	if keepStatus != "running" {
+		t.Errorf("expected c-keep status 'running', got %q", keepStatus)
+	}
+	if goneStatus != "destroyed" {
+		t.Errorf("expected c-gone status 'destroyed', got %q", goneStatus)
 	}
 }

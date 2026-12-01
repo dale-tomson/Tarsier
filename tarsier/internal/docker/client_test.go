@@ -414,22 +414,22 @@ func TestDiscovery_SyncContainersSupersedesAndReconcilesStale(t *testing.T) {
 		t.Fatalf("v2 sync failed: %v", err)
 	}
 
-	// 1. Verify c1 (old web-server) status was changed to 'exited'
+	// 1. Verify c1 (old web-server) status was reconciled to 'destroyed' (absent from snapshot)
 	var c1Status string
 	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c1'`).Scan(&c1Status); err != nil {
 		t.Fatalf("query c1 status: %v", err)
 	}
-	if c1Status != "exited" {
-		t.Errorf("expected superseded c1 status 'exited', got %q", c1Status)
+	if c1Status != "destroyed" {
+		t.Errorf("expected absent c1 status 'destroyed', got %q", c1Status)
 	}
 
-	// 2. Verify c2 (absent redis-cache) status was reconciled to 'exited'
+	// 2. Verify c2 (absent redis-cache) status was reconciled to 'destroyed'
 	var c2Status string
 	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c2'`).Scan(&c2Status); err != nil {
 		t.Fatalf("query c2 status: %v", err)
 	}
-	if c2Status != "exited" {
-		t.Errorf("expected absent c2 status 'exited', got %q", c2Status)
+	if c2Status != "destroyed" {
+		t.Errorf("expected absent c2 status 'destroyed', got %q", c2Status)
 	}
 
 	// 3. Verify c3 (new web-server) status is 'running'
@@ -587,26 +587,30 @@ func TestDiscovery_SyncContainersPrunesExpiredExited(t *testing.T) {
 
 	now := time.Now().Unix()
 
-	// Seed expired exited/dead containers (> 24h ago) and a recently exited one (< 24h ago)
+	// Seed expired exited/dead/destroyed containers (> 6h ago) and a recently exited one (< 6h ago)
 	err = store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(txCtx, `
 			INSERT INTO container (id, name, image, first_seen, last_seen, last_status, restart_count)
 			VALUES
 				('old-runner-1', 'ephemeral-1', 'alpine:3.18', ?, ?, 'exited', 0),
 				('old-runner-2', 'ephemeral-2', 'alpine:3.18', ?, ?, 'dead', 0),
+				('old-destroyed', 'ephemeral-3', 'alpine:3.18', ?, ?, 'destroyed', 0),
 				('recent-exited', 'recent-job', 'alpine:3.18', ?, ?, 'exited', 0);
 
 			INSERT INTO container_event (container_id, ts, type, detail)
 			VALUES
 				('old-runner-1', ?, 'die', 'exit_code=0'),
 				('old-runner-2', ?, 'die', 'exit_code=1'),
+				('old-destroyed', ?, 'destroy', ''),
 				('recent-exited', ?, 'die', 'exit_code=0');
 		`,
-			now-26*3600, now-25*3600,
-			now-28*3600, now-26*3600,
+			now-8*3600, now-7*3600,
+			now-10*3600, now-8*3600,
+			now-9*3600, now-7*3600,
 			now-3*3600, now-2*3600,
-			now-25*3600,
-			now-26*3600,
+			now-7*3600,
+			now-8*3600,
+			now-7*3600,
 			now-2*3600,
 		)
 		return err
@@ -615,6 +619,8 @@ func TestDiscovery_SyncContainersPrunesExpiredExited(t *testing.T) {
 		t.Fatalf("seed expired containers failed: %v", err)
 	}
 
+	// Snapshot from ListContainers(all=true) includes recent-exited as exited and c-active as running.
+	// Also test custom 6h retention parameter (and default 6h behavior).
 	activeContainers := []ContainerInfo{
 		{
 			ID:           "c-active",
@@ -623,14 +629,21 @@ func TestDiscovery_SyncContainersPrunesExpiredExited(t *testing.T) {
 			State:        "running",
 			RestartCount: 0,
 		},
+		{
+			ID:           "recent-exited",
+			Name:         "recent-job",
+			Image:        "alpine:3.18",
+			State:        "exited",
+			RestartCount: 0,
+		},
 	}
 
-	if err := SyncContainers(ctx, store.Config, activeContainers, 500); err != nil {
+	if err := SyncContainers(ctx, store.Config, activeContainers, 500, 6*time.Hour); err != nil {
 		t.Fatalf("SyncContainers failed: %v", err)
 	}
 
 	// Expired containers and their events should be deleted
-	for _, expiredID := range []string{"old-runner-1", "old-runner-2"} {
+	for _, expiredID := range []string{"old-runner-1", "old-runner-2", "old-destroyed"} {
 		var cCount, evCount int
 		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM container WHERE id = ?;`, expiredID).Scan(&cCount)
 		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM container_event WHERE container_id = ?;`, expiredID).Scan(&evCount)
@@ -642,13 +655,78 @@ func TestDiscovery_SyncContainersPrunesExpiredExited(t *testing.T) {
 		}
 	}
 
-	// Recently exited and active containers should remain
-	for _, keptID := range []string{"recent-exited", "c-active"} {
-		var cCount int
-		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM container WHERE id = ?;`, keptID).Scan(&cCount)
-		if cCount != 1 {
-			t.Errorf("expected container %s to remain, count=%d", keptID, cCount)
+	// Recently exited and active containers should remain with expected statuses
+	for _, tc := range []struct {
+		id     string
+		status string
+	}{
+		{id: "recent-exited", status: "exited"},
+		{id: "c-active", status: "running"},
+	} {
+		var status string
+		if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = ?;`, tc.id).Scan(&status); err != nil {
+			t.Errorf("expected container %s to remain, err=%v", tc.id, err)
+		} else if status != tc.status {
+			t.Errorf("expected container %s status %q, got %q", tc.id, tc.status, status)
 		}
+	}
+}
+
+func TestDiscovery_SyncContainersMarksAbsentAsDestroyed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dbDir := t.TempDir()
+	store, err := db.Open(ctx, dbDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	// Seed initial running and exited containers
+	initial := []ContainerInfo{
+		{ID: "c-run-keep", Name: "web", Image: "nginx:alpine", State: "running"},
+		{ID: "c-run-gone", Name: "ephemeral-run", Image: "alpine", State: "running"},
+		{ID: "c-exit-gone", Name: "ephemeral-exit", Image: "alpine", State: "exited"},
+	}
+	if err := SyncContainers(ctx, store.Config, initial, 500); err != nil {
+		t.Fatalf("initial SyncContainers failed: %v", err)
+	}
+
+	// Next ListContainers(all=true) snapshot omits c-run-gone and c-exit-gone, and includes a destroyed entry.
+	snapshot := []ContainerInfo{
+		{ID: "c-run-keep", Name: "web", Image: "nginx:alpine", State: "running"},
+		{ID: "c-explicit-destroyed", Name: "removed-one", Image: "alpine", State: "destroyed"},
+	}
+	if err := SyncContainers(ctx, store.Config, snapshot, 500); err != nil {
+		t.Fatalf("second SyncContainers failed: %v", err)
+	}
+
+	for _, id := range []string{"c-run-gone", "c-exit-gone", "c-explicit-destroyed"} {
+		var status string
+		if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = ?;`, id).Scan(&status); err != nil {
+			t.Fatalf("query status for %s: %v", id, err)
+		}
+		if status != "destroyed" {
+			t.Errorf("expected %s to have status 'destroyed', got %q", id, status)
+		}
+	}
+
+	var keepStatus string
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c-run-keep';`).Scan(&keepStatus); err != nil {
+		t.Fatalf("query c-run-keep: %v", err)
+	}
+	if keepStatus != "running" {
+		t.Errorf("expected c-run-keep status 'running', got %q", keepStatus)
+	}
+
+	// Explicit destroyed entry in snapshot must NOT upsert a source row
+	var destroyedSourceCount int
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM source WHERE kind = 'container' AND name = 'removed-one';`).Scan(&destroyedSourceCount); err != nil {
+		t.Fatalf("query source count for removed-one: %v", err)
+	}
+	if destroyedSourceCount != 0 {
+		t.Errorf("expected 0 source rows for destroyed container in snapshot, got %d", destroyedSourceCount)
 	}
 }
 
@@ -749,8 +827,8 @@ func TestClient_And_SyncContainers_NormalizeLeadingSlashes(t *testing.T) {
 	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'cid-legacy';`).Scan(&legacyStatus); err != nil {
 		t.Fatalf("query legacy status failed: %v", err)
 	}
-	if legacyStatus != "exited" {
-		t.Errorf("expected legacy /quilltab record to be superseded to 'exited', got %q", legacyStatus)
+	if legacyStatus != "destroyed" {
+		t.Errorf("expected absent legacy /quilltab record to be marked 'destroyed', got %q", legacyStatus)
 	}
 
 	var newName, newImage string

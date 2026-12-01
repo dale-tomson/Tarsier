@@ -16,4 +16,4 @@ data/
 *.db-shm
 *.db-wal
 
-
+.omo

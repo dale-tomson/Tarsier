@@ -633,3 +633,86 @@ func TestEventWatcher_ProcessFrameNormalizesLeadingSlashes(t *testing.T) {
 		t.Errorf("expected normalized Image 'quillstone/quilltab:684d2b2e', got %q", ev.Image)
 	}
 }
+
+func TestEventWatcher_DestroyMarksDestroyedWithoutUpsertingSource(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dbDir := t.TempDir()
+	store, err := db.Open(ctx, dbDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	// Seed an existing container and source row so we verify last_seen on source is not refreshed on destroy.
+	if err := store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(txCtx, `
+			INSERT INTO container (id, name, image, first_seen, last_seen, last_status, restart_count)
+			VALUES ('c-existing', 'existing-svc', 'alpine:3.18', 1700000000, 1700000100, 'exited', 0);
+
+			INSERT INTO source (kind, name, host_id, first_seen, last_seen)
+			VALUES ('container', 'existing-svc', 1, 1700000000, 1700000100);
+		`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed existing container and source: %v", err)
+	}
+
+	watcher := NewEventWatcher(nil, nil, store.Config)
+
+	// 1. Destroy event for a brand-new container ID/name must mark container destroyed and NOT insert a source row.
+	if err := watcher.persistAndDispatch(ctx, ContainerEvent{
+		ContainerID:   "c-ephemeral",
+		ContainerName: "ephemeral-destroyed",
+		Image:         "busybox:latest",
+		Action:        "destroy",
+		TS:            1700000500,
+	}); err != nil {
+		t.Fatalf("persistAndDispatch destroy (new) failed: %v", err)
+	}
+
+	var ephStatus string
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status FROM container WHERE id = 'c-ephemeral'`).Scan(&ephStatus); err != nil {
+		t.Fatalf("query c-ephemeral status: %v", err)
+	}
+	if ephStatus != "destroyed" {
+		t.Errorf("expected c-ephemeral last_status 'destroyed', got %q", ephStatus)
+	}
+
+	var ephSourceCount int
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT count(*) FROM source WHERE kind = 'container' AND name = 'ephemeral-destroyed'`).Scan(&ephSourceCount); err != nil {
+		t.Fatalf("query ephemeral-destroyed source count: %v", err)
+	}
+	if ephSourceCount != 0 {
+		t.Errorf("expected 0 source rows for destroyed container, got %d", ephSourceCount)
+	}
+
+	// 2. Destroy event for an existing container must mark container destroyed and NOT refresh source.last_seen.
+	if err := watcher.persistAndDispatch(ctx, ContainerEvent{
+		ContainerID:   "c-existing",
+		ContainerName: "existing-svc",
+		Image:         "alpine:3.18",
+		Action:        "destroy",
+		TS:            1700000600,
+	}); err != nil {
+		t.Fatalf("persistAndDispatch destroy (existing) failed: %v", err)
+	}
+
+	var existingStatus string
+	var existingLastSeen int64
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_status, last_seen FROM container WHERE id = 'c-existing'`).Scan(&existingStatus, &existingLastSeen); err != nil {
+		t.Fatalf("query c-existing status: %v", err)
+	}
+	if existingStatus != "destroyed" || existingLastSeen != 1700000600 {
+		t.Errorf("expected c-existing status='destroyed', last_seen=1700000600; got status=%q, last_seen=%d", existingStatus, existingLastSeen)
+	}
+
+	var sourceLastSeen int64
+	if err := store.Config.RO.QueryRowContext(ctx, `SELECT last_seen FROM source WHERE kind = 'container' AND name = 'existing-svc'`).Scan(&sourceLastSeen); err != nil {
+		t.Fatalf("query existing-svc source last_seen: %v", err)
+	}
+	if sourceLastSeen != 1700000100 {
+		t.Errorf("expected existing-svc source last_seen to remain 1700000100, got %d", sourceLastSeen)
+	}
+}

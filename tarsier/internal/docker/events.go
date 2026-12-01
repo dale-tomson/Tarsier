@@ -465,15 +465,17 @@ func (w *EventWatcher) persistAndDispatch(ctx context.Context, ev ContainerEvent
 				return fmt.Errorf("upsert container state (%s): %w", ev.Action, err)
 			}
 
-			// 3. Upsert source entry
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO source (kind, name, host_id, first_seen, last_seen)
-				VALUES ('container', ?, 1, ?, ?)
-				ON CONFLICT(kind, name) DO UPDATE SET
-					last_seen = excluded.last_seen;
-			`, ev.ContainerName, ev.TS, ev.TS)
-			if err != nil {
-				return fmt.Errorf("upsert source (%s): %w", ev.ContainerName, err)
+			// 3. Upsert source entry (skip on destroy so container removal does not create or refresh a source row)
+			if ev.Action != "destroy" {
+				_, err = tx.ExecContext(ctx, `
+					INSERT INTO source (kind, name, host_id, first_seen, last_seen)
+					VALUES ('container', ?, 1, ?, ?)
+					ON CONFLICT(kind, name) DO UPDATE SET
+						last_seen = excluded.last_seen;
+				`, ev.ContainerName, ev.TS, ev.TS)
+				if err != nil {
+					return fmt.Errorf("upsert source (%s): %w", ev.ContainerName, err)
+				}
 			}
 
 			return nil

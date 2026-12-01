@@ -470,3 +470,121 @@ func (e *RetentionExecutor) PruneExitedContainers(ctx context.Context, cutoffTS 
 
 	return deletedCount, nil
 }
+
+// PruneOrphanedContainerSources removes container source and source_offset rows
+// that have no matching container record and no remaining .chunk log files on disk.
+func (e *RetentionExecutor) PruneOrphanedContainerSources(ctx context.Context, logsDir string) (int64, error) {
+	if e.configDB == nil {
+		return 0, nil
+	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if logsDir == "" {
+		logsDir = e.logsDir
+	}
+
+	rows, err := e.configDB.RO.QueryContext(ctx, `
+		SELECT s.id
+		FROM source s
+		WHERE s.kind = 'container'
+		  AND NOT EXISTS (
+			  SELECT 1 FROM container c
+			  WHERE TRIM(s.name, '/') = TRIM(c.name, '/')
+		  );
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("query orphaned container sources: %w", err)
+	}
+
+	var candidateIDs []int64
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan orphaned container source: %w", scanErr)
+		}
+		candidateIDs = append(candidateIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate orphaned container sources: %w", err)
+	}
+	rows.Close()
+
+	if len(candidateIDs) == 0 {
+		return 0, nil
+	}
+
+	var toDelete []int64
+	for _, id := range candidateIDs {
+		sourceLogDir := filepath.Join(logsDir, strconv.FormatInt(id, 10))
+		entries, readErr := os.ReadDir(sourceLogDir)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				toDelete = append(toDelete, id)
+			}
+			continue
+		}
+		hasChunk := false
+		for _, entry := range entries {
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".chunk" {
+				hasChunk = true
+				break
+			}
+		}
+		if !hasChunk {
+			toDelete = append(toDelete, id)
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+
+	var deletedCount int64
+	err = e.configDB.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		delSourceStmt, err := tx.PrepareContext(txCtx, `
+			DELETE FROM source
+			WHERE id = ?
+			  AND kind = 'container'
+			  AND NOT EXISTS (
+				  SELECT 1 FROM container c
+				  WHERE TRIM(source.name, '/') = TRIM(c.name, '/')
+			  );
+		`)
+		if err != nil {
+			return fmt.Errorf("prepare delete source: %w", err)
+		}
+		defer delSourceStmt.Close()
+
+		delOffsetStmt, err := tx.PrepareContext(txCtx, `DELETE FROM source_offset WHERE source_id = ?;`)
+		if err != nil {
+			return fmt.Errorf("prepare delete source_offset: %w", err)
+		}
+		defer delOffsetStmt.Close()
+
+		for _, id := range toDelete {
+			res, execErr := delSourceStmt.ExecContext(txCtx, id)
+			if execErr != nil {
+				return fmt.Errorf("delete source %d: %w", id, execErr)
+			}
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				return fmt.Errorf("rows affected %d: %w", id, affErr)
+			}
+			if affected > 0 {
+				if _, offErr := delOffsetStmt.ExecContext(txCtx, id); offErr != nil {
+					return fmt.Errorf("delete source_offset %d: %w", id, offErr)
+				}
+				deletedCount += affected
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("prune orphaned container sources: %w", err)
+	}
+
+	return deletedCount, nil
+}

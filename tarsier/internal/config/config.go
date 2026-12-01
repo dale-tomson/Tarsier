@@ -163,7 +163,7 @@ func NewDefaultConfig() *Config {
 			Metrics1m:        "7d",
 			Metrics5m:        "30d",
 			Metrics1d:        "90d",
-			ContainersExited: "24h",
+			ContainersExited: "6h",
 		},
 		Host: HostConfig{
 			Enabled:       boolPtr(true),
