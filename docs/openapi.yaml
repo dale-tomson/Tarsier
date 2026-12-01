@@ -717,8 +717,20 @@ paths:
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
+        "408":
+          description: Rule preview canceled (`preview_canceled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/ErrorInternal"
+        "504":
+          description: Rule preview timed out after 10s (`preview_timeout`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/alerts/rules/export:
     get:
@@ -807,6 +819,11 @@ paths:
           schema:
             type: integer
             default: 0
+        - name: cursor
+          in: query
+          description: Keyset pagination cursor (`<unix_sec>:<id>` or legacy `<unix_sec>`); malformed cursors return HTTP 400 (`invalid_param`)
+          schema:
+            type: string
       responses:
         "200":
           description: Alert events history
@@ -816,6 +833,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/AlertEvent"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -1040,11 +1059,17 @@ components:
         - error
       properties:
         error:
-          type: string
-          example: invalid_param
-        message:
-          type: string
-          example: start time cannot exceed end time
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              example: invalid_param
+            message:
+              type: string
+              example: start time cannot exceed end time
 
     HealthzResponse:
       type: object
@@ -1608,6 +1633,7 @@ components:
           example: false
         matched_targets:
           type: array
+          description: Matching targets capped at 25 in deterministic order
           items:
             type: object
             properties:
@@ -1622,6 +1648,7 @@ components:
           example: 3
         sample_lines:
           type: array
+          description: Sample log lines, diagnostic messages, or a truncation note when more than 25 targets match
           items:
             type: string
 
