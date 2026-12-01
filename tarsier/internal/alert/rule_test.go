@@ -84,6 +84,34 @@ func TestCompileRule_ValidationAndLimits(t *testing.T) {
 					Channels:      []string{"email"},
 				},
 			},
+			{
+				name: "Valid Custom Metric And Max ForSec",
+				rule: AlertRule{
+					Name:          "Custom Queue Depth",
+					Kind:          "metric",
+					Enabled:       true,
+					Severity:      "warning",
+					Target:        "custom-worker-pool",
+					ConditionJSON: `{"metric":"custom_queue_depth","operator":">","threshold":500}`,
+					ForSec:        MaxForSec,
+					CooldownSec:   0,
+					Channels:      []string{"discord"},
+				},
+			},
+			{
+				name: "Valid Freeform Target With Mid-String Wildcard And Max CooldownSec",
+				rule: AlertRule{
+					Name:          "Freeform Target",
+					Kind:          "log",
+					Enabled:       true,
+					Severity:      "info",
+					Target:        "worker-*-blue",
+					ConditionJSON: validLogSubJSON,
+					ForSec:        0,
+					CooldownSec:   MaxCooldownSec,
+					Channels:      []string{"email"},
+				},
+			},
 		}
 
 		for _, tc := range tests {
@@ -167,7 +195,20 @@ func TestCompileRule_ValidationAndLimits(t *testing.T) {
 					ForSec:        -1,
 					Channels:      []string{"discord"},
 				},
-				errContains: "for_sec -1 out of range",
+				errContains: "for_sec -1 out of range (0..86400 seconds / 24 hours)",
+			},
+			{
+				name: "ForSec Above Max",
+				rule: AlertRule{
+					Name:          "ForSec Above Max",
+					Kind:          "metric",
+					Severity:      "critical",
+					Target:        "host",
+					ConditionJSON: validMetricJSON,
+					ForSec:        MaxForSec + 1,
+					Channels:      []string{"discord"},
+				},
+				errContains: "for_sec 86401 out of range (0..86400 seconds / 24 hours)",
 			},
 			{
 				name: "Negative CooldownSec",
@@ -180,7 +221,20 @@ func TestCompileRule_ValidationAndLimits(t *testing.T) {
 					CooldownSec:   -5,
 					Channels:      []string{"discord"},
 				},
-				errContains: "cooldown_sec -5 out of range",
+				errContains: "cooldown_sec -5 out of range (0..604800 seconds / 7 days)",
+			},
+			{
+				name: "CooldownSec Above Max",
+				rule: AlertRule{
+					Name:          "CooldownSec Above Max",
+					Kind:          "metric",
+					Severity:      "critical",
+					Target:        "host",
+					ConditionJSON: validMetricJSON,
+					CooldownSec:   MaxCooldownSec + 1,
+					Channels:      []string{"discord"},
+				},
+				errContains: "cooldown_sec 604801 out of range (0..604800 seconds / 7 days)",
 			},
 			{
 				name: "No Channels",
@@ -314,6 +368,20 @@ func TestCompileRule_ValidationAndLimits(t *testing.T) {
 		}
 		if wildcardNoColon.MatchesTarget("container:web-worker") {
 			t.Error("api-* should not match container:web-worker")
+		}
+
+		// Mid-string wildcard stays permissive at compile time and matches literally
+		midWildcard, err := CompileRule(AlertRule{
+			Name: "Mid Wildcard", Kind: "metric", Severity: "info", Target: "worker-*-blue", ConditionJSON: validMetricJSON, Channels: []string{"discord"},
+		})
+		if err != nil {
+			t.Fatalf("mid-string wildcard should compile without error, got: %v", err)
+		}
+		if !midWildcard.MatchesTarget("worker-*-blue") {
+			t.Error("worker-*-blue should match literally")
+		}
+		if midWildcard.MatchesTarget("worker-1-blue") {
+			t.Error("worker-*-blue should not expand mid-string wildcard")
 		}
 
 		// Substring matching (case-insensitive)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,8 +40,40 @@ type EventFilter struct {
 	RuleID   int64
 	Severity string
 	State    string
-	Cursor   int64 // Unix seconds cursor for created_at (< cursor)
+	Cursor   int64 // Unix seconds cursor for created_at
+	CursorID int64 // Optional event ID tie-breaker for composite keyset cursor (<unix_sec>:<id>)
 	Limit    int   // 1..1000, default 200
+}
+
+// ParseEventCursor parses an optional alert history cursor string.
+// Supported formats are empty string (no cursor), "<unix_sec>" (legacy integer cursor),
+// or "<unix_sec>:<id>" (composite keyset cursor).
+func ParseEventCursor(raw string) (int64, int64, error) {
+	if raw == "" {
+		return 0, 0, nil
+	}
+
+	if strings.Contains(raw, ":") {
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 {
+			return 0, 0, errors.New("invalid cursor format: expected <unix_sec> or <unix_sec>:<id>")
+		}
+		sec, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || sec <= 0 {
+			return 0, 0, errors.New("invalid cursor timestamp: expected positive unix seconds")
+		}
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || id <= 0 {
+			return 0, 0, errors.New("invalid cursor id: expected positive integer")
+		}
+		return sec, id, nil
+	}
+
+	sec, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || sec <= 0 {
+		return 0, 0, errors.New("invalid cursor: expected <unix_sec> or <unix_sec>:<id>")
+	}
+	return sec, 0, nil
 }
 
 // RuleStore provides database CRUD and query operations for alert rules and events in config.db.
@@ -387,6 +420,13 @@ func (s *RuleStore) UpdateAlertEventNotifyStatus(ctx context.Context, id int64, 
 
 // ListAlertEvents queries historical alert incidents with keyset cursor pagination.
 func (s *RuleStore) ListAlertEvents(ctx context.Context, filter EventFilter) ([]AlertEvent, error) {
+	if filter.Cursor < 0 || filter.CursorID < 0 {
+		return nil, errors.New("invalid event cursor: cursor values must be non-negative")
+	}
+	if filter.CursorID > 0 && filter.Cursor == 0 {
+		return nil, errors.New("invalid event cursor: cursor timestamp is required when cursor id is set")
+	}
+
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 200
@@ -411,8 +451,13 @@ func (s *RuleStore) ListAlertEvents(ctx context.Context, filter EventFilter) ([]
 		args = append(args, strings.ToLower(filter.State))
 	}
 	if filter.Cursor > 0 {
-		whereClauses = append(whereClauses, "created_at < ?")
-		args = append(args, filter.Cursor)
+		if filter.CursorID > 0 {
+			whereClauses = append(whereClauses, "(created_at < ? OR (created_at = ? AND id < ?))")
+			args = append(args, filter.Cursor, filter.Cursor, filter.CursorID)
+		} else {
+			whereClauses = append(whereClauses, "created_at < ?")
+			args = append(args, filter.Cursor)
+		}
 	}
 
 	whereSQL := ""

@@ -27,7 +27,6 @@ type StarterTemplate struct {
 	Rule        alert.AlertRule `json:"rule"`
 }
 
-
 func (s *Server) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
 	defaultChannels := []string{"discord"}
 	if s.cfg.Notifiers.Email.Enabled && len(s.cfg.Notifiers.Email.To) > 0 {
@@ -248,23 +247,22 @@ func (s *Server) handleImportRules(w http.ResponseWriter, r *http.Request) {
 
 // handleAlertHistory queries historical alert incidents with keyset pagination.
 func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	cursorSec, cursorID, err := alert.ParseEventCursor(q.Get("cursor"))
+	if err != nil {
+		auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", err.Error())
+		return
+	}
+
 	if s.ruleStore == nil {
 		auth.WriteJSON(w, http.StatusOK, []alert.AlertEvent{})
 		return
 	}
 
-	q := r.URL.Query()
 	limit := 200
 	if l := q.Get("limit"); l != "" {
 		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
 			limit = parsed
-		}
-	}
-
-	var cursor int64
-	if c := q.Get("cursor"); c != "" {
-		if parsed, err := strconv.ParseInt(c, 10, 64); err == nil {
-			cursor = parsed
 		}
 	}
 
@@ -279,7 +277,8 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 		RuleID:   ruleID,
 		Severity: q.Get("severity"),
 		State:    q.Get("state"),
-		Cursor:   cursor,
+		Cursor:   cursorSec,
+		CursorID: cursorID,
 		Limit:    limit,
 	}
 
