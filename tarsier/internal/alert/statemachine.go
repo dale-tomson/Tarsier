@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,15 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
+
+const stateWriteTimeout = 5 * time.Second
+
+func withWriteTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, stateWriteTimeout)
+}
 
 // AlertState defines the lifecycle state of a rule target.
 type AlertState string
@@ -80,7 +90,7 @@ func NewStateMachine(cache *RuleCache, store *RuleStore, dbHandle *db.Handle, di
 
 	// Wire OnSwap callback into ruleCache if provided
 	if cache != nil {
-		cache.SetOnSwap(sm.OnRulesSwapped)
+		cache.AddOnSwap(sm.OnRulesSwapped)
 	}
 
 	return sm
@@ -105,13 +115,31 @@ func (sm *StateMachine) Observe(ctx context.Context, obs EvalObservation) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	st, exists := sm.states[key]
-	if !exists {
-		if !obs.Breached {
-			// Target is healthy and has no pending/firing state; do not store StateOK.
+	if sm.ruleCache != nil {
+		snap := sm.ruleCache.Snapshot()
+		if snap == nil {
 			return
 		}
-		st = &RuleTargetState{
+		liveRule, exists := snap.ByID[obs.Rule.ID]
+		if !exists || liveRule == nil || liveRule.ID != obs.Rule.ID || !liveRule.Enabled {
+			return
+		}
+		if obs.Rule.UpdatedAt.Before(liveRule.UpdatedAt) {
+			return
+		}
+	}
+
+	st, exists := sm.states[key]
+	if !exists && !obs.Breached {
+		// Target is healthy and has no pending/firing state; do not store StateOK.
+		return
+	}
+
+	var base RuleTargetState
+	if exists {
+		base = *st
+	} else {
+		base = RuleTargetState{
 			RuleID:   obs.Rule.ID,
 			RuleName: obs.Rule.Name,
 			Target:   obs.Target,
@@ -119,124 +147,171 @@ func (sm *StateMachine) Observe(ctx context.Context, obs EvalObservation) {
 			Severity: obs.Rule.Severity,
 			Since:    nowSec,
 		}
-		sm.states[key] = st
 	}
 
 	if obs.Breached {
-		sm.handleBreach(ctx, obs, st, nowSec, key)
+		sm.handleBreach(ctx, obs, base, nowSec, key)
 	} else {
-		sm.handleRecovery(ctx, obs, st, nowSec, key)
+		sm.handleRecovery(ctx, obs, base, nowSec, key)
 	}
 }
 
-func (sm *StateMachine) handleBreach(ctx context.Context, obs EvalObservation, st *RuleTargetState, nowSec int64, key StateKey) {
-	st.RuleName = obs.Rule.Name
-	st.Severity = obs.Rule.Severity
-	st.LastValue = obs.Value
-	st.LastSummary = obs.Summary
-	st.LastDetails = obs.Details
+func (sm *StateMachine) commitState(key StateKey, next *RuleTargetState) {
+	if existing, ok := sm.states[key]; ok {
+		*existing = *next
+		return
+	}
+	copied := *next
+	sm.states[key] = &copied
+}
 
-	switch st.State {
+func (sm *StateMachine) handleBreach(ctx context.Context, obs EvalObservation, next RuleTargetState, nowSec int64, key StateKey) {
+	next.RuleName = obs.Rule.Name
+	next.Severity = obs.Rule.Severity
+	next.LastValue = obs.Value
+	next.LastSummary = obs.Summary
+	next.LastDetails = obs.Details
+
+	switch next.State {
 	case StateOK:
 		if obs.Rule.ForSec > 0 {
 			// Transition to Pending
-			st.State = StatePending
-			st.Since = nowSec
-			sm.persistState(ctx, st)
+			next.State = StatePending
+			next.Since = nowSec
+			if err := sm.persistState(ctx, &next); err != nil {
+				log.Printf("[alert] failed to persist pending state for rule %d target %s: %v", key.RuleID, key.Target, err)
+				return
+			}
+			sm.commitState(key, &next)
 		} else {
 			// Instant fire
-			sm.transitionToFiring(ctx, obs, st, nowSec)
+			sm.transitionToFiring(ctx, obs, &next, nowSec, key)
 		}
 
 	case StatePending:
 		// Check if sustained duration condition satisfied
-		if nowSec-st.Since >= int64(obs.Rule.ForSec) {
-			sm.transitionToFiring(ctx, obs, st, nowSec)
+		if nowSec-next.Since >= int64(obs.Rule.ForSec) {
+			sm.transitionToFiring(ctx, obs, &next, nowSec, key)
 		} else {
-			sm.persistState(ctx, st)
+			if err := sm.persistState(ctx, &next); err != nil {
+				log.Printf("[alert] failed to persist pending state update for rule %d target %s: %v", key.RuleID, key.Target, err)
+				return
+			}
+			sm.commitState(key, &next)
 		}
 
 	case StateFiring:
 		// Ongoing breach: check cooldown & severity escalation
-		shouldNotify := false
-		cooldownSatisfied := obs.Rule.CooldownSec > 0 && (nowSec-st.LastNotified) >= int64(obs.Rule.CooldownSec)
-		severityEscalated := severityRank(obs.Rule.Severity) > severityRank(st.NotifiedSev)
-
-		if cooldownSatisfied || severityEscalated {
-			shouldNotify = true
-		}
+		cooldownSatisfied := obs.Rule.CooldownSec > 0 && (nowSec-next.LastNotified) >= int64(obs.Rule.CooldownSec)
+		severityEscalated := severityRank(obs.Rule.Severity) > severityRank(next.NotifiedSev)
+		shouldNotify := cooldownSatisfied || severityEscalated
 
 		if shouldNotify {
-			st.LastNotified = nowSec
-			st.NotifiedSev = obs.Rule.Severity
-			sm.persistState(ctx, st)
-			sm.dispatchNotification(obs, st, "firing")
-		} else {
-			sm.persistState(ctx, st)
+			next.LastNotified = nowSec
+			next.NotifiedSev = obs.Rule.Severity
+		}
+
+		if err := sm.persistState(ctx, &next); err != nil {
+			log.Printf("[alert] failed to persist firing state update for rule %d target %s: %v", key.RuleID, key.Target, err)
+			return
+		}
+		sm.commitState(key, &next)
+
+		if shouldNotify {
+			sm.dispatchNotification(obs, &next, "firing")
 		}
 	}
 }
 
-func (sm *StateMachine) transitionToFiring(ctx context.Context, obs EvalObservation, st *RuleTargetState, nowSec int64) {
-	st.State = StateFiring
-	st.Since = nowSec
-	st.LastFired = nowSec
-	st.LastNotified = nowSec
-	st.NotifiedSev = obs.Rule.Severity
+func (sm *StateMachine) transitionToFiring(ctx context.Context, obs EvalObservation, next *RuleTargetState, nowSec int64, key StateKey) {
+	next.State = StateFiring
+	next.Since = nowSec
+	next.LastFired = nowSec
+	next.LastNotified = nowSec
+	next.NotifiedSev = obs.Rule.Severity
 
-	// Create open alert_event in config.db
-	if sm.ruleStore != nil {
-		detailsBytes, _ := json.Marshal(obs.Details)
-		eventID, err := sm.ruleStore.InsertAlertEvent(ctx, AlertEvent{
-			RuleID:       obs.Rule.ID,
-			RuleName:     obs.Rule.Name,
-			Target:       obs.Target,
-			Severity:     obs.Rule.Severity,
-			State:        "firing",
-			Started:      nowSec,
-			Resolved:     0,
-			Summary:      obs.Summary,
-			DetailsJSON:  string(detailsBytes),
-			NotifyStatus: "pending",
-			CreatedAt:    time.Unix(nowSec, 0).UTC(),
+	if sm.dbHandle != nil {
+		detailsBytes, err := json.Marshal(obs.Details)
+		if err != nil {
+			detailsBytes = []byte("{}")
+		}
+
+		writeCtx, cancel := withWriteTimeout(ctx)
+		defer cancel()
+
+		err = sm.dbHandle.ExecWrite(writeCtx, func(ctx context.Context, tx *sql.Tx) error {
+			if sm.ruleStore != nil {
+				eventID, err := insertAlertEventTx(ctx, tx, AlertEvent{
+					RuleID:       obs.Rule.ID,
+					RuleName:     obs.Rule.Name,
+					Target:       obs.Target,
+					Severity:     obs.Rule.Severity,
+					State:        "firing",
+					Started:      nowSec,
+					Resolved:     0,
+					Summary:      obs.Summary,
+					DetailsJSON:  string(detailsBytes),
+					NotifyStatus: "pending",
+					CreatedAt:    time.Unix(nowSec, 0).UTC(),
+				})
+				if err != nil {
+					return err
+				}
+				next.ActiveEventID = eventID
+			}
+			return upsertAlertRuleStateTx(ctx, tx, next)
 		})
-		if err == nil {
-			st.ActiveEventID = eventID
+		if err != nil {
+			log.Printf("[alert] failed to persist firing transition for rule %d target %s: %v", key.RuleID, key.Target, err)
+			return
 		}
 	}
 
-	sm.persistState(ctx, st)
-	sm.dispatchNotification(obs, st, "firing")
+	sm.commitState(key, next)
+	sm.dispatchNotification(obs, next, "firing")
 }
 
-func (sm *StateMachine) handleRecovery(ctx context.Context, obs EvalObservation, st *RuleTargetState, nowSec int64, key StateKey) {
+func (sm *StateMachine) handleRecovery(ctx context.Context, obs EvalObservation, st RuleTargetState, nowSec int64, key StateKey) {
 	switch st.State {
 	case StatePending:
 		// Transient blip cleared before for_sec: reset to OK with zero notifications
-		st.State = StateOK
-		st.Since = nowSec
-		sm.deleteState(ctx, key)
+		if err := sm.deleteStateDB(ctx, key); err != nil {
+			log.Printf("[alert] failed to delete pending state for rule %d target %s: %v", key.RuleID, key.Target, err)
+			return
+		}
+		delete(sm.states, key)
 
 	case StateFiring:
-		// Active alert resolved!
-		st.State = StateOK
-		st.Since = nowSec
+		if sm.dbHandle != nil {
+			writeCtx, cancel := withWriteTimeout(ctx)
+			defer cancel()
 
-		// Resolve open event in config.db
-		if sm.ruleStore != nil && st.ActiveEventID > 0 {
-			_ = sm.ruleStore.UpdateAlertEventResolved(ctx, st.ActiveEventID, nowSec)
+			err := sm.dbHandle.ExecWrite(writeCtx, func(ctx context.Context, tx *sql.Tx) error {
+				if sm.ruleStore != nil && st.ActiveEventID > 0 {
+					if err := updateAlertEventResolvedTx(ctx, tx, st.ActiveEventID, nowSec); err != nil {
+						return err
+					}
+				}
+				return deleteAlertRuleStateTx(ctx, tx, key)
+			})
+			if err != nil {
+				log.Printf("[alert] failed to persist recovery for rule %d target %s: %v", key.RuleID, key.Target, err)
+				return
+			}
 		}
 
-		// Dispatch resolution notification if enabled
+		delete(sm.states, key)
 		if obs.Rule.NotifyRecovery {
-			sm.dispatchNotification(obs, st, "resolved")
+			sm.dispatchNotification(obs, &st, "resolved")
 		}
-		st.ActiveEventID = 0
-		sm.deleteState(ctx, key)
 
 	case StateOK:
 		// Prune any orphaned healthy state from memory and DB
-		sm.deleteState(ctx, key)
+		if err := sm.deleteStateDB(ctx, key); err != nil {
+			log.Printf("[alert] failed to delete ok state for rule %d target %s: %v", key.RuleID, key.Target, err)
+			return
+		}
+		delete(sm.states, key)
 	}
 }
 
@@ -259,50 +334,67 @@ func (sm *StateMachine) dispatchNotification(obs EvalObservation, st *RuleTarget
 	sm.dispatcher.Dispatch(obs.Rule.Channels, n)
 }
 
-func (sm *StateMachine) persistState(ctx context.Context, st *RuleTargetState) {
+func (sm *StateMachine) persistState(ctx context.Context, st *RuleTargetState) error {
 	if sm.dbHandle == nil {
-		return
+		return nil
 	}
 
-	detailsBytes, _ := json.Marshal(st.LastDetails)
-	_ = sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		query := `
-			INSERT INTO alert_rule_state (
-				rule_id, target, state, since, last_fired, last_notified,
-				notified_sev, active_event_id, value, summary, details_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(rule_id, target) DO UPDATE SET
-				state = excluded.state,
-				since = excluded.since,
-				last_fired = excluded.last_fired,
-				last_notified = excluded.last_notified,
-				notified_sev = excluded.notified_sev,
-				active_event_id = excluded.active_event_id,
-				value = excluded.value,
-				summary = excluded.summary,
-				details_json = excluded.details_json
-		`
-		_, err := tx.ExecContext(ctx, query,
-			st.RuleID, st.Target, string(st.State), st.Since, st.LastFired, st.LastNotified,
-			st.NotifiedSev, st.ActiveEventID, st.LastValue, st.LastSummary, string(detailsBytes),
-		)
-		return err
+	writeCtx, cancel := withWriteTimeout(ctx)
+	defer cancel()
+
+	return sm.dbHandle.ExecWrite(writeCtx, func(ctx context.Context, tx *sql.Tx) error {
+		return upsertAlertRuleStateTx(ctx, tx, st)
 	})
 }
 
-func (sm *StateMachine) deleteState(ctx context.Context, key StateKey) {
-	delete(sm.states, key)
+func (sm *StateMachine) deleteStateDB(ctx context.Context, key StateKey) error {
 	if sm.dbHandle == nil {
-		return
+		return nil
 	}
 
-	_ = sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			"DELETE FROM alert_rule_state WHERE rule_id = ? AND target = ?",
-			key.RuleID, key.Target,
-		)
-		return err
+	writeCtx, cancel := withWriteTimeout(ctx)
+	defer cancel()
+
+	return sm.dbHandle.ExecWrite(writeCtx, func(ctx context.Context, tx *sql.Tx) error {
+		return deleteAlertRuleStateTx(ctx, tx, key)
 	})
+}
+
+func upsertAlertRuleStateTx(ctx context.Context, tx *sql.Tx, st *RuleTargetState) error {
+	detailsBytes, err := json.Marshal(st.LastDetails)
+	if err != nil {
+		detailsBytes = []byte("{}")
+	}
+
+	query := `
+		INSERT INTO alert_rule_state (
+			rule_id, target, state, since, last_fired, last_notified,
+			notified_sev, active_event_id, value, summary, details_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(rule_id, target) DO UPDATE SET
+			state = excluded.state,
+			since = excluded.since,
+			last_fired = excluded.last_fired,
+			last_notified = excluded.last_notified,
+			notified_sev = excluded.notified_sev,
+			active_event_id = excluded.active_event_id,
+			value = excluded.value,
+			summary = excluded.summary,
+			details_json = excluded.details_json
+	`
+	_, execErr := tx.ExecContext(ctx, query,
+		st.RuleID, st.Target, string(st.State), st.Since, st.LastFired, st.LastNotified,
+		st.NotifiedSev, st.ActiveEventID, st.LastValue, st.LastSummary, string(detailsBytes),
+	)
+	return execErr
+}
+
+func deleteAlertRuleStateTx(ctx context.Context, tx *sql.Tx, key StateKey) error {
+	_, err := tx.ExecContext(ctx,
+		"DELETE FROM alert_rule_state WHERE rule_id = ? AND target = ?",
+		key.RuleID, key.Target,
+	)
+	return err
 }
 
 // Restore loads persistent alert states from config.db on startup.
@@ -367,49 +459,75 @@ func (sm *StateMachine) Restore(ctx context.Context) error {
 	return rows.Err()
 }
 
+type swapPurgeItem struct {
+	key           StateKey
+	activeEventID int64
+}
+
 // OnRulesSwapped cleans up any stale state when rules are updated, disabled, or deleted.
 func (sm *StateMachine) OnRulesSwapped(oldSet, newSet *RuleSet) {
+	if newSet == nil {
+		return
+	}
+
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
+	var toPurge []swapPurgeItem
 	for key, st := range sm.states {
 		newRule, exists := newSet.ByID[key.RuleID]
 		shouldPurge := false
 
-		if !exists || !newRule.Enabled {
+		if !exists || newRule == nil || !newRule.Enabled {
 			shouldPurge = true
 		} else if oldSet != nil {
-			if oldRule, oldExists := oldSet.ByID[key.RuleID]; oldExists {
-				if !newRule.UpdatedAt.Equal(oldRule.UpdatedAt) ||
-					newRule.ForSec != oldRule.ForSec ||
-					newRule.CooldownSec != oldRule.CooldownSec ||
-					newRule.Severity != oldRule.Severity ||
-					newRule.Target != oldRule.Target ||
-					newRule.ConditionJSON != oldRule.ConditionJSON {
-					shouldPurge = true
-				}
+			if oldRule, oldExists := oldSet.ByID[key.RuleID]; oldExists && ruleChanged(oldRule, newRule) {
+				shouldPurge = true
 			}
 		}
 
 		if shouldPurge {
-			delete(sm.states, key)
-			if sm.dbHandle != nil {
-				_ = sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-					_, err := tx.ExecContext(ctx,
-						"DELETE FROM alert_rule_state WHERE rule_id = ? AND target = ?",
-						key.RuleID, key.Target,
-					)
-					return err
-				})
-			}
-			// If firing, mark event resolved on best effort
+			var eventID int64
 			if st.State == StateFiring && st.ActiveEventID > 0 && sm.ruleStore != nil {
-				_ = sm.ruleStore.UpdateAlertEventResolved(ctx, st.ActiveEventID, time.Now().UTC().Unix())
+				eventID = st.ActiveEventID
 			}
+			toPurge = append(toPurge, swapPurgeItem{
+				key:           key,
+				activeEventID: eventID,
+			})
 		}
+	}
+
+	if len(toPurge) == 0 {
+		return
+	}
+
+	if sm.dbHandle != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), stateWriteTimeout)
+		defer cancel()
+
+		nowSec := sm.clock.Now().UTC().Unix()
+		err := sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			for _, item := range toPurge {
+				if err := deleteAlertRuleStateTx(ctx, tx, item.key); err != nil {
+					return err
+				}
+				if item.activeEventID > 0 {
+					if err := updateAlertEventResolvedTx(ctx, tx, item.activeEventID, nowSec); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Printf("[alert] failed to purge swapped rule states: %v", err)
+			return
+		}
+	}
+
+	for _, item := range toPurge {
+		delete(sm.states, item.key)
 	}
 }
 

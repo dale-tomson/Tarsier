@@ -642,3 +642,306 @@ func TestMetricEvaluator_ContainerTargetAndMetricNormalization(t *testing.T) {
 		t.Errorf("expected host alert to breach with 91.0 cpu_pct, got obs: %+v", obs)
 	}
 }
+
+type slowPurgingSink struct {
+	mu           sync.Mutex
+	observations []EvalObservation
+	delay        time.Duration
+	onObserve    func(obs EvalObservation)
+}
+
+func (s *slowPurgingSink) Observe(ctx context.Context, obs EvalObservation) {
+	time.Sleep(s.delay)
+	if s.onObserve != nil {
+		s.onObserve(obs)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observations = append(s.observations, obs)
+}
+
+func (s *slowPurgingSink) Observations() []EvalObservation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]EvalObservation, len(s.observations))
+	copy(out, s.observations)
+	return out
+}
+
+func TestEvaluators_SlowSinkOutsideLockRace(t *testing.T) {
+	t.Run("MetricEvaluator EvalOnce disappeared target recovery", func(t *testing.T) {
+		dbStore, err := db.Open(context.Background(), t.TempDir())
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		defer dbStore.Close()
+
+		ctx := context.Background()
+		ruleStore := NewRuleStore(dbStore.Config)
+		r, err := ruleStore.CreateRule(ctx, AlertRule{
+			Name:          "Disk Disappear Race",
+			Kind:          "metric",
+			Enabled:       true,
+			Severity:      "critical",
+			Target:        "disk:*",
+			ConditionJSON: `{"metric":"disk_used_pct","operator":">","threshold":80.0}`,
+			Channels:      []string{"discord"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule: %v", err)
+		}
+
+		cache := NewRuleCache(ruleStore)
+		if err := cache.Reload(ctx); err != nil {
+			t.Fatalf("Reload: %v", err)
+		}
+
+		hotCache := metrics.NewHotCache(100, 180)
+		clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+
+		var eval *MetricEvaluator
+		sink := &slowPurgingSink{
+			delay: 5 * time.Millisecond,
+			onObserve: func(obs EvalObservation) {
+				// Re-entering PurgeRule from inside Observe deadlocks if e.mu is held.
+				if !obs.Breached && eval != nil {
+					eval.PurgeRule(obs.Rule.ID)
+				}
+			},
+		}
+		eval = NewMetricEvaluator(cache, hotCache, sink, clock)
+
+		hotCache.Record(model.MetricSample{
+			Entity: "disk:/tmp", Metric: "disk_used_pct", Value: 95.0, TS: clock.Now().Unix(),
+		})
+		eval.EvalOnce(ctx)
+
+		// Replace hotCache so disk:/tmp disappears (e.g. unmounted disk) while disk:/ remains active.
+		clock.Advance(10 * time.Second)
+		freshHot := metrics.NewHotCache(100, 180)
+		freshHot.Record(model.MetricSample{
+			Entity: "disk:/", Metric: "disk_used_pct", Value: 20.0, TS: clock.Now().Unix(),
+		})
+		eval.hotCache = freshHot
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 10; i++ {
+				eval.PurgeRule(r.ID + 999)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		eval.EvalOnce(ctx)
+		<-done
+
+		var recovered bool
+		for _, o := range sink.Observations() {
+			if o.Rule.ID == r.ID && !o.Breached && o.Target == "disk:/tmp" {
+				recovered = true
+			}
+		}
+		if !recovered {
+			t.Fatalf("expected disappeared target recovery observation")
+		}
+	})
+
+	t.Run("ContainerEvaluator SweepWindows recovery", func(t *testing.T) {
+		dbStore, err := db.Open(context.Background(), t.TempDir())
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		defer dbStore.Close()
+
+		ctx := context.Background()
+		ruleStore := NewRuleStore(dbStore.Config)
+		r, err := ruleStore.CreateRule(ctx, AlertRule{
+			Name:          "Container Restart Race",
+			Kind:          "container",
+			Enabled:       true,
+			Severity:      "warning",
+			Target:        "container:*",
+			ConditionJSON: `{"events":["restart"],"threshold":2,"window_sec":60}`,
+			Channels:      []string{"discord"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule: %v", err)
+		}
+
+		cache := NewRuleCache(ruleStore)
+		if err := cache.Reload(ctx); err != nil {
+			t.Fatalf("Reload: %v", err)
+		}
+
+		clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+		var eval *ContainerEvaluator
+		sink := &slowPurgingSink{
+			delay: 5 * time.Millisecond,
+			onObserve: func(obs EvalObservation) {
+				if !obs.Breached && eval != nil {
+					eval.PurgeRule(obs.Rule.ID)
+				}
+			},
+		}
+		eval = NewContainerEvaluator(cache, sink, clock)
+
+		t0 := clock.Now().Unix()
+		eval.OnContainerEvent(ctx, docker.ContainerEvent{ContainerID: "c1", ContainerName: "api", Action: "restart", TS: t0})
+		eval.OnContainerEvent(ctx, docker.ContainerEvent{ContainerID: "c1", ContainerName: "api", Action: "restart", TS: t0 + 5})
+
+		clock.Advance(90 * time.Second)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 10; i++ {
+				eval.PurgeRule(r.ID + 999)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		eval.SweepWindows(ctx)
+		<-done
+
+		var recovered bool
+		for _, o := range sink.Observations() {
+			if o.Rule.ID == r.ID && !o.Breached && o.Target == "container:api" {
+				recovered = true
+			}
+		}
+		if !recovered {
+			t.Fatalf("expected container sweep recovery observation")
+		}
+	})
+}
+
+func TestRuleSwap_PurgesChangedPreservesUntouched(t *testing.T) {
+	dbStore, err := db.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ctx := context.Background()
+	ruleStore := NewRuleStore(dbStore.Config)
+
+	// Two log rules, two container rules, two metric rules: one of each will be updated, one untouched.
+	logChanged, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Log Changed", Kind: "log", Enabled: true, Severity: "warning", Target: "api",
+		ConditionJSON: `{"pattern":"err","threshold":2,"window_sec":60}`, Channels: []string{"discord"},
+	})
+	logUntouched, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Log Untouched", Kind: "log", Enabled: true, Severity: "warning", Target: "api",
+		ConditionJSON: `{"pattern":"err","threshold":2,"window_sec":60}`, Channels: []string{"discord"},
+	})
+	contChanged, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Container Changed", Kind: "container", Enabled: true, Severity: "warning", Target: "container:*",
+		ConditionJSON: `{"events":["restart"],"threshold":2,"window_sec":60}`, Channels: []string{"discord"},
+	})
+	contUntouched, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Container Untouched", Kind: "container", Enabled: true, Severity: "warning", Target: "container:*",
+		ConditionJSON: `{"events":["restart"],"threshold":2,"window_sec":60}`, Channels: []string{"discord"},
+	})
+	metChanged, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Metric Changed", Kind: "metric", Enabled: true, Severity: "warning", Target: "host",
+		ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":80}`, Channels: []string{"discord"},
+	})
+	metUntouched, _ := ruleStore.CreateRule(ctx, AlertRule{
+		Name: "Metric Untouched", Kind: "metric", Enabled: true, Severity: "warning", Target: "host",
+		ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":80}`, Channels: []string{"discord"},
+	})
+
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	clock := newFakeClock(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+	sink := &recordingSink{}
+	hotCache := metrics.NewHotCache(100, 180)
+
+	metricEval := NewMetricEvaluator(cache, hotCache, sink, clock)
+	containerEval := NewContainerEvaluator(cache, sink, clock)
+	logEval := NewLogEvaluator(cache, nil, sink, clock)
+
+	cache.AddOnSwap(func(oldSet, newSet *RuleSet) {
+		for _, id := range RuleIDsToPurge(oldSet, newSet) {
+			metricEval.PurgeRule(id)
+			containerEval.PurgeRule(id)
+			logEval.PurgeRule(id)
+		}
+	})
+
+	// Populate active breach windows across all 6 rules.
+	for i := 0; i < 2; i++ {
+		logEval.ProcessEntry(ctx, model.LogEntry{
+			SourceID: "api", Level: model.LevelError, Message: []byte("err boom"), Timestamp: clock.Now(),
+		})
+		containerEval.OnContainerEvent(ctx, docker.ContainerEvent{
+			ContainerID: "c1", ContainerName: "api", Action: "restart", TS: clock.Now().Unix(),
+		})
+	}
+	hotCache.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 95, TS: clock.Now().Unix()})
+	metricEval.EvalOnce(ctx)
+
+	logEval.mu.Lock()
+	if !logEval.windows[logWindowKey{ruleID: logChanged.ID, sourceName: "api"}].breached ||
+		!logEval.windows[logWindowKey{ruleID: logUntouched.ID, sourceName: "api"}].breached {
+		logEval.mu.Unlock()
+		t.Fatal("expected both log windows to be breached before swap")
+	}
+	logEval.mu.Unlock()
+
+	// Update only the *Changed rules.
+	logChanged.ConditionJSON = `{"pattern":"err","threshold":5,"window_sec":60}`
+	if _, err := ruleStore.UpdateRule(ctx, logChanged); err != nil {
+		t.Fatalf("UpdateRule log: %v", err)
+	}
+	contChanged.ConditionJSON = `{"events":["restart"],"threshold":5,"window_sec":60}`
+	if _, err := ruleStore.UpdateRule(ctx, contChanged); err != nil {
+		t.Fatalf("UpdateRule container: %v", err)
+	}
+	metChanged.ConditionJSON = `{"metric":"cpu_pct","operator":">","threshold":99}`
+	if _, err := ruleStore.UpdateRule(ctx, metChanged); err != nil {
+		t.Fatalf("UpdateRule metric: %v", err)
+	}
+
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("Reload after updates: %v", err)
+	}
+
+	// Changed rules must be purged; untouched rules must preserve active breach windows.
+	logEval.mu.Lock()
+	_, logChangedExists := logEval.windows[logWindowKey{ruleID: logChanged.ID, sourceName: "api"}]
+	logUntouchedState := logEval.windows[logWindowKey{ruleID: logUntouched.ID, sourceName: "api"}]
+	logEval.mu.Unlock()
+	if logChangedExists {
+		t.Errorf("expected logChanged window to be purged")
+	}
+	if logUntouchedState == nil || !logUntouchedState.breached {
+		t.Errorf("expected logUntouched window to stay breached, got %+v", logUntouchedState)
+	}
+
+	containerEval.mu.Lock()
+	_, contChangedExists := containerEval.windows[containerWindowKey{ruleID: contChanged.ID, containerName: "api"}]
+	contUntouchedState := containerEval.windows[containerWindowKey{ruleID: contUntouched.ID, containerName: "api"}]
+	containerEval.mu.Unlock()
+	if contChangedExists {
+		t.Errorf("expected contChanged window to be purged")
+	}
+	if contUntouchedState == nil || !contUntouchedState.breached {
+		t.Errorf("expected contUntouched window to stay breached, got %+v", contUntouchedState)
+	}
+
+	metricEval.mu.Lock()
+	metChangedBreached := metricEval.activeBreach[metricTargetKey{ruleID: metChanged.ID, target: "host"}]
+	metUntouchedBreached := metricEval.activeBreach[metricTargetKey{ruleID: metUntouched.ID, target: "host"}]
+	metricEval.mu.Unlock()
+	if metChangedBreached {
+		t.Errorf("expected metChanged activeBreach to be purged")
+	}
+	if !metUntouchedBreached {
+		t.Errorf("expected metUntouched activeBreach to remain true")
+	}
+}

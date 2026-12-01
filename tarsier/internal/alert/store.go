@@ -324,42 +324,54 @@ func (s *RuleStore) DeleteRule(ctx context.Context, id int64) error {
 func (s *RuleStore) InsertAlertEvent(ctx context.Context, ev AlertEvent) (int64, error) {
 	var eventID int64
 	err := s.handle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		nowSec := ev.CreatedAt.UTC().Unix()
-		if nowSec <= 0 {
-			nowSec = time.Now().UTC().Unix()
-		}
-
-		query := `
-			INSERT INTO alert_event (
-				rule_id, rule_name, target, severity, state, started, resolved,
-				summary, details_json, notify_status, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`
-		res, execErr := tx.ExecContext(ctx, query,
-			ev.RuleID, ev.RuleName, ev.Target, ev.Severity, ev.State,
-			ev.Started, ev.Resolved, ev.Summary, ev.DetailsJSON, ev.NotifyStatus, nowSec,
-		)
-		if execErr != nil {
-			return fmt.Errorf("insert alert event: %w", execErr)
-		}
-
-		var idErr error
-		eventID, idErr = res.LastInsertId()
-		return idErr
+		var txErr error
+		eventID, txErr = insertAlertEventTx(ctx, tx, ev)
+		return txErr
 	})
 
 	return eventID, err
 }
 
+func insertAlertEventTx(ctx context.Context, tx *sql.Tx, ev AlertEvent) (int64, error) {
+	nowSec := ev.CreatedAt.UTC().Unix()
+	if nowSec <= 0 {
+		nowSec = time.Now().UTC().Unix()
+	}
+
+	query := `
+		INSERT INTO alert_event (
+			rule_id, rule_name, target, severity, state, started, resolved,
+			summary, details_json, notify_status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	res, execErr := tx.ExecContext(ctx, query,
+		ev.RuleID, ev.RuleName, ev.Target, ev.Severity, ev.State,
+		ev.Started, ev.Resolved, ev.Summary, ev.DetailsJSON, ev.NotifyStatus, nowSec,
+	)
+	if execErr != nil {
+		return 0, fmt.Errorf("insert alert event: %w", execErr)
+	}
+
+	eventID, idErr := res.LastInsertId()
+	if idErr != nil {
+		return 0, fmt.Errorf("last insert id: %w", idErr)
+	}
+	return eventID, nil
+}
+
 // UpdateAlertEventResolved marks an alert event as resolved in config.db.
 func (s *RuleStore) UpdateAlertEventResolved(ctx context.Context, id int64, resolvedAt int64) error {
 	return s.handle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			"UPDATE alert_event SET state = 'resolved', resolved = ? WHERE id = ?",
-			resolvedAt, id,
-		)
-		return err
+		return updateAlertEventResolvedTx(ctx, tx, id, resolvedAt)
 	})
+}
+
+func updateAlertEventResolvedTx(ctx context.Context, tx *sql.Tx, id int64, resolvedAt int64) error {
+	_, err := tx.ExecContext(ctx,
+		"UPDATE alert_event SET state = 'resolved', resolved = ? WHERE id = ?",
+		resolvedAt, id,
+	)
+	return err
 }
 
 // UpdateAlertEventNotifyStatus updates the delivery status of an alert event.
