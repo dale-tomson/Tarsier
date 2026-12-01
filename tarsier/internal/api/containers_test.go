@@ -310,13 +310,13 @@ func TestContainersAPI_ExcludesExpiredExitedContainers(t *testing.T) {
 				('id-recent-exited', 'recent-job', 'alpine:3.18', ?, ?, 'exited', 0),
 				('id-old-exited', 'old-runner-1', 'alpine:3.18', ?, ?, 'exited', 0),
 				('id-old-dead', 'old-runner-2', 'alpine:3.18', ?, ?, 'dead', 0),
-				('id-old-destroyed', 'old-runner-3', 'alpine:3.18', ?, ?, 'destroyed', 0);
+				('id-recent-destroyed', 'destroyed-job', 'alpine:3.18', ?, ?, 'destroyed', 0);
 		`,
 			nowUnix-48*3600, nowUnix-36*3600,
-			nowUnix-13*3600, nowUnix-12*3600,
-			nowUnix-30*3600, nowUnix-25*3600,
-			nowUnix-30*3600, nowUnix-26*3600,
-			nowUnix-30*3600, nowUnix-25*3600,
+			nowUnix-3*3600, nowUnix-2*3600,
+			nowUnix-10*3600, nowUnix-7*3600,
+			nowUnix-10*3600, nowUnix-7*3600,
+			nowUnix-60, nowUnix-10,
 		)
 		return err
 	})
@@ -324,7 +324,8 @@ func TestContainersAPI_ExcludesExpiredExitedContainers(t *testing.T) {
 		t.Fatalf("seed containers failed: %v", err)
 	}
 
-	// 1. Listing should only include active-app and recent-job
+	// 1. Listing should only include active-app and recent-job (2h exited < 6h horizon);
+	// expired exited/dead (7h ago) and destroyed (even 10s ago) must be excluded.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/containers", nil)
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
@@ -361,7 +362,17 @@ func TestContainersAPI_ExcludesExpiredExitedContainers(t *testing.T) {
 		t.Errorf("expected 404 Not Found for expired exited container, got %d", recExpired.Code)
 	}
 
-	// 3. Detail endpoint for recent exited container should return 200
+	// 3. Detail endpoint for destroyed container should return 404 immediately
+	reqDestroyed := httptest.NewRequest(http.MethodGet, "/api/v1/containers/destroyed-job", nil)
+	reqDestroyed.AddCookie(cookie)
+	recDestroyed := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recDestroyed, reqDestroyed)
+
+	if recDestroyed.Code != http.StatusNotFound {
+		t.Errorf("expected 404 Not Found for destroyed container, got %d", recDestroyed.Code)
+	}
+
+	// 4. Detail endpoint for recent exited container should return 200
 	reqRecent := httptest.NewRequest(http.MethodGet, "/api/v1/containers/recent-job", nil)
 	reqRecent.AddCookie(cookie)
 	recRecent := httptest.NewRecorder()

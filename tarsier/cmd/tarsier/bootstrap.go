@@ -252,10 +252,28 @@ func bootstrapCollectors(
 		} else {
 			log.Printf("Docker daemon connected at %s (mode: %s)", cfg.Docker.Socket, dockerFilter)
 
+			exitedRetention := parseContainersExitedRetention(cfg.Retention.ContainersExited)
+
 			initList, listErr := dockerClient.ListContainers(ctx, true)
 			if listErr == nil {
-				_ = docker.SyncContainers(ctx, store.Config, initList, cfg.Cache.MaxSources)
+				_ = docker.SyncContainers(ctx, store.Config, initList, cfg.Cache.MaxSources, exitedRetention)
 			}
+
+			go func() {
+				reconcileTicker := time.NewTicker(5 * time.Minute)
+				defer reconcileTicker.Stop()
+
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-reconcileTicker.C:
+						reconcileCtx, reconcileCancel := context.WithTimeout(ctx, 10*time.Second)
+						reconcileDockerContainers(reconcileCtx, dockerClient, store.Config, cfg.Cache.MaxSources, exitedRetention)
+						reconcileCancel()
+					}
+				}
+			}()
 
 			if logIngestor != nil && (cfg.Docker.CollectLogs == nil || *cfg.Docker.CollectLogs) {
 				dockerLogManager = docker.NewLogManager(docker.LogManagerConfig{
@@ -539,4 +557,29 @@ func parseDurationOrDefault(val string, defaultVal time.Duration) time.Duration 
 		return defaultVal
 	}
 	return d
+}
+
+func parseContainersExitedRetention(val string) time.Duration {
+	const defaultExitedRetention = 6 * time.Hour
+	if val == "" {
+		return defaultExitedRetention
+	}
+	d, err := config.ParseDuration(val)
+	if err != nil || d <= 0 {
+		return defaultExitedRetention
+	}
+	return d
+}
+
+func reconcileDockerContainers(ctx context.Context, client *docker.Client, configDB *db.Handle, maxSources int, exitedRetention time.Duration) {
+	if client == nil || configDB == nil {
+		return
+	}
+	list, err := client.ListContainers(ctx, true)
+	if err != nil {
+		return
+	}
+	if syncErr := docker.SyncContainers(ctx, configDB, list, maxSources, exitedRetention); syncErr != nil && !errors.Is(syncErr, context.Canceled) {
+		log.Printf("Warning: periodic docker container sync failed: %v", syncErr)
+	}
 }

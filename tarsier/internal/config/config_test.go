@@ -174,8 +174,8 @@ server: {}
 		if cfg.Retention.Logs != "7d" {
 			t.Errorf("expected default retention logs 7d, got %s", cfg.Retention.Logs)
 		}
-		if cfg.Retention.ContainersExited != "24h" {
-			t.Errorf("expected default retention containers_exited 24h, got %s", cfg.Retention.ContainersExited)
+		if cfg.Retention.ContainersExited != "6h" {
+			t.Errorf("expected default retention containers_exited 6h, got %s", cfg.Retention.ContainersExited)
 		}
 		if cfg.Cleanup.BatchSize != 5000 {
 			t.Errorf("expected default batch size 5000, got %d", cfg.Cleanup.BatchSize)

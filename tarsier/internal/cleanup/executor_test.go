@@ -512,6 +512,93 @@ func TestExecutor_PruneExitedContainers(t *testing.T) {
 	}
 }
 
+func TestExecutor_PruneOrphanedContainerSources(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	logsDir := filepath.Join(tmpDir, "logs")
+
+	store, err := db.Open(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Seed sources, source_offsets, and containers:
+	// id=1: orphaned container source, no log directory -> prune
+	// id=2: orphaned container source, empty log directory (no .chunk) -> prune
+	// id=3: orphaned container source, has .chunk file -> keep (retention.logs protection)
+	// id=4: container source with matching container via TRIM(name, '/') -> keep
+	// id=5: file source with no container and no log directory -> keep
+	err = store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(txCtx, `
+			INSERT INTO source (id, kind, name, host_id, first_seen, last_seen)
+			VALUES
+				(1, 'container', 'orphan-no-dir', 1, 1000, 2000),
+				(2, 'container', '/orphan-empty-dir', 1, 1000, 2000),
+				(3, 'container', 'orphan-with-chunks', 1, 1000, 2000),
+				(4, 'container', 'active-web', 1, 1000, 2000),
+				(5, 'file', '/var/log/syslog', 1, 1000, 2000);
+
+			INSERT INTO source_offset (source_id, inode, offset, last_ts)
+			VALUES
+				(1, 0, 100, 2000),
+				(2, 0, 200, 2000),
+				(3, 0, 300, 2000),
+				(4, 0, 400, 2000),
+				(5, 123, 500, 2000);
+
+			INSERT INTO container (id, name, image, first_seen, last_seen, last_status, restart_count)
+			VALUES
+				('cid-web', '/active-web', 'nginx:alpine', 1000, 2000, 'running', 0);
+		`)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed sources failed: %v", err)
+	}
+
+	// Create empty dir for source 2 and chunk file for source 3
+	if err := os.MkdirAll(filepath.Join(logsDir, "2"), 0750); err != nil {
+		t.Fatalf("MkdirAll source 2: %v", err)
+	}
+	src3Dir := filepath.Join(logsDir, "3")
+	if err := os.MkdirAll(src3Dir, 0750); err != nil {
+		t.Fatalf("MkdirAll source 3: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(src3Dir, "2026-11-15.chunk"), []byte("chunk"), 0640); err != nil {
+		t.Fatalf("WriteFile source 3 chunk: %v", err)
+	}
+
+	executor := NewRetentionExecutor(tmpDir, store.Metrics, store.Config, 5000, 10*time.Millisecond)
+	pruned, err := executor.PruneOrphanedContainerSources(ctx, logsDir)
+	if err != nil {
+		t.Fatalf("PruneOrphanedContainerSources failed: %v", err)
+	}
+	if pruned != 2 {
+		t.Fatalf("expected 2 pruned orphaned sources, got %d", pruned)
+	}
+
+	// Verify sources 1 and 2 are deleted from both source and source_offset
+	for _, deletedID := range []int64{1, 2} {
+		var srcCount, offCount int
+		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM source WHERE id = ?;`, deletedID).Scan(&srcCount)
+		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM source_offset WHERE source_id = ?;`, deletedID).Scan(&offCount)
+		if srcCount != 0 || offCount != 0 {
+			t.Errorf("expected source %d to be deleted (srcCount=%d, offCount=%d)", deletedID, srcCount, offCount)
+		}
+	}
+
+	// Verify sources 3, 4, and 5 remain in both source and source_offset
+	for _, keptID := range []int64{3, 4, 5} {
+		var srcCount, offCount int
+		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM source WHERE id = ?;`, keptID).Scan(&srcCount)
+		_ = store.Config.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM source_offset WHERE source_id = ?;`, keptID).Scan(&offCount)
+		if srcCount != 1 || offCount != 1 {
+			t.Errorf("expected source %d to be kept (srcCount=%d, offCount=%d)", keptID, srcCount, offCount)
+		}
+	}
+}
+
 func writeTestIdxRecords(t *testing.T, path string, recordCounts []uint32, trailing []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {

@@ -336,8 +336,21 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 		log.Printf("[cleanup] [%s] exited containers prune failed: %v", trigger, err)
 		return result, fmt.Errorf("prune exited containers: %w", err)
 	}
-	log.Printf("[cleanup] [%s] database rows pruned: %d metrics rows, %d container event rows, %d exited container rows",
-		trigger, metricsPruned, eventsPruned, containersPruned)
+
+	logsDir := ""
+	if m.cfg != nil && m.cfg.Storage.Path != "" {
+		logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
+	}
+	sourcesPruned, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir)
+	if err != nil {
+		result.FinishedAt = time.Now().UTC()
+		result.DurationMs = result.FinishedAt.Sub(startedAt).Milliseconds()
+		_ = m.persistRunRecord(ctx, &result)
+		log.Printf("[cleanup] [%s] orphaned container sources prune failed: %v", trigger, err)
+		return result, fmt.Errorf("prune orphaned container sources: %w", err)
+	}
+	log.Printf("[cleanup] [%s] database rows pruned: %d metrics rows, %d container event rows, %d exited container rows, %d orphaned container sources",
+		trigger, metricsPruned, eventsPruned, containersPruned, sourcesPruned)
 
 	// 6. Post-Cleanup Database Maintenance
 	if m.maintainer != nil {
@@ -405,7 +418,7 @@ func (m *CleanupManager) ComputeRetentionPlan(now time.Time, dryRun bool) (Reten
 		plan.EventsCutoffTS = now.Add(-30 * 24 * time.Hour).Unix()
 	}
 
-	// 6. Exited containers cutoff (defaults to 24h)
+	// 6. Exited containers cutoff (defaults to 6h)
 	plan.ContainersCutoffTS = m.containersCutoffTS(now)
 
 	// Discover expired chunk files
@@ -469,7 +482,7 @@ func (m *CleanupManager) persistRunRecord(ctx context.Context, res *CleanupRunRe
 
 // containersCutoffTS returns the Unix seconds cutoff for pruning exited containers.
 func (m *CleanupManager) containersCutoffTS(now time.Time) int64 {
-	d := 24 * time.Hour
+	d := 6 * time.Hour
 	if m.cfg != nil && m.cfg.Retention.ContainersExited != "" {
 		if parsed, err := config.ParseDuration(m.cfg.Retention.ContainersExited); err == nil && parsed > 0 {
 			d = parsed
@@ -523,6 +536,16 @@ func (m *CleanupManager) Start(ctx context.Context) {
 						log.Printf("[cleanup] hourly exited container prune failed: %v", err)
 					} else if pruned > 0 {
 						log.Printf("[cleanup] hourly prune: removed %d expired exited containers", pruned)
+					}
+
+					logsDir := ""
+					if m.cfg != nil && m.cfg.Storage.Path != "" {
+						logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
+					}
+					if prunedSources, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir); err != nil {
+						log.Printf("[cleanup] hourly orphaned container source prune failed: %v", err)
+					} else if prunedSources > 0 {
+						log.Printf("[cleanup] hourly prune: removed %d orphaned container sources", prunedSources)
 					}
 				}
 			}

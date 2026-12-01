@@ -116,9 +116,9 @@ retention:
   # Retention horizon for exited, dead, or destroyed container records in 'config.db'.
   # Containers that have not restarted within this window are pruned along with their
   # lifecycle events (raw log chunks remain governed by 'retention.logs').
-  # Valid units: "h", "d" (e.g. "24h", "48h", "7d").
-  # Default: "24h"
-  containers_exited: "24h"
+  # Valid units: "h", "d" (e.g. "6h", "24h", "48h", "7d").
+  # Default: "6h"
+  containers_exited: "6h"
 
 # ------------------------------------------------------------------------------
 # 5. Host Telemetry Collection (Linux /proc, /sys, statfs)
