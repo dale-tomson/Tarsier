@@ -59,6 +59,11 @@ if (!Array.isArray(entries)) return [];
 return entries.sort((a, b) => {
 const tsA = (a && a.ts) || '';
 const tsB = (b && b.ts) || '';
+const msA = Date.parse(tsA);
+const msB = Date.parse(tsB);
+if (!isNaN(msA) && !isNaN(msB) && msA !== msB) {
+return msA < msB ? 1 : -1;
+}
 if (tsA !== tsB) {
 return tsA < tsB ? 1 : -1;
 }
@@ -66,6 +71,17 @@ const idA = (a && a.id) || '';
 const idB = (b && b.id) || '';
 return idA < idB ? 1 : (idA > idB ? -1 : 0);
 });
+}
+function extractLogsMeta(res) {
+if (!res) {
+return { hasMore: false, nextCursor: '', scannedBlocks: 0, fromCache: false };
+}
+return {
+hasMore: !!(res.has_more !== undefined ? res.has_more : res.hasMore),
+nextCursor: (res.next_cursor !== undefined ? res.next_cursor : res.nextCursor) || '',
+scannedBlocks: (res.scanned_blocks !== undefined ? res.scanned_blocks : res.scannedBlocks) || 0,
+fromCache: !!(res.from_cache !== undefined ? res.from_cache : res.fromCache)
+};
 }
 window.LogsController = function(appStore) {
 return {
@@ -82,7 +98,7 @@ timeFrom: '',
 timeTo: '',
 level: '',
 stream: '',
-limit: 100,
+limit: 50,
 entries: [],
 loading: false,
 error: null,
@@ -348,7 +364,7 @@ this.timeFrom = '';
 this.timeTo = '';
 this.level = '';
 this.stream = '';
-this.limit = 100;
+this.limit = 50;
 this.onFilterChange();
 },
 toggleRegex() {
@@ -382,7 +398,7 @@ if (!this.selectedSource) return;
 this.loading = true;
 this.error = null;
 try {
-const limitVal = this.limit || 100;
+const limitVal = this.limit || 50;
 let url = '/api/v1/logs?source=' + encodeURIComponent(this.selectedSource) + '&limit=' + encodeURIComponent(limitVal);
 if (this.query) {
 url += '&q=' + encodeURIComponent(this.query);
@@ -421,10 +437,11 @@ url += '&cursor=' + encodeURIComponent(this.nextCursor);
 }
 const res = await appStore.apiFetch(url);
 const newEntries = (res && res.entries) || [];
-this.hasMore = !!(res && res.hasMore);
-this.nextCursor = (res && res.nextCursor) || '';
-this.scannedBlocks = (res && res.scannedBlocks) || 0;
-this.fromCache = !!(res && res.fromCache);
+const meta = extractLogsMeta(res);
+this.hasMore = meta.hasMore;
+this.nextCursor = meta.nextCursor;
+this.scannedBlocks = meta.scannedBlocks;
+this.fromCache = meta.fromCache;
 if (appendMode) {
 const seen = new Set(this.entries.map(e => e.id));
 for (let i = 0; i < newEntries.length; i++) {
@@ -460,20 +477,49 @@ if (this.regex) url += '&regex=true';
 }
 if (this.level) url += '&level=' + encodeURIComponent(this.level);
 if (this.stream) url += '&stream=' + encodeURIComponent(this.stream);
+let addedFromParam = false;
+if (this.entries.length > 0) {
+const newestMs = Date.parse(this.entries[0] && this.entries[0].ts);
+if (!isNaN(newestMs)) {
+const pollFromMs = newestMs - 5000;
+let finalFromMs = pollFromMs;
 if (this.timeRange && this.timeRange !== 'custom') {
+const durSec = this.parseDurationSeconds(this.timeRange);
+if (durSec > 0) {
+const rangeFromMs = Date.now() - durSec * 1000;
+finalFromMs = Math.max(pollFromMs, rangeFromMs);
+}
+}
+url += '&from=' + encodeURIComponent(new Date(finalFromMs).toISOString());
+addedFromParam = true;
+}
+}
+if (!addedFromParam) {
+if (this.timeRange === 'custom') {
+if (this.timeFrom) {
+const fromDate = new Date(this.timeFrom);
+if (!isNaN(fromDate.getTime())) {
+url += '&from=' + encodeURIComponent(fromDate.toISOString());
+}
+}
+} else if (this.timeRange) {
 const durSec = this.parseDurationSeconds(this.timeRange);
 if (durSec > 0) {
 const fromDate = new Date(Date.now() - durSec * 1000);
 url += '&from=' + encodeURIComponent(fromDate.toISOString());
 }
 }
+}
 const res = await appStore.apiFetch(url);
 const latestEntries = (res && res.entries) || [];
 if (latestEntries.length === 0) return;
 if (this.entries.length === 0) {
+const meta = extractLogsMeta(res);
 this.entries = sortLatestFirst(latestEntries);
-this.nextCursor = (res && res.nextCursor) || '';
-this.hasMore = !!(res && res.hasMore);
+this.nextCursor = meta.nextCursor;
+this.hasMore = meta.hasMore;
+this.scannedBlocks = meta.scannedBlocks;
+this.fromCache = meta.fromCache;
 return;
 }
 const existingIDs = new Set(this.entries.map(e => e.id));
