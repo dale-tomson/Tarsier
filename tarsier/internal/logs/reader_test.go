@@ -514,6 +514,227 @@ func TestLogQueryEngine_Search_InvalidCursor(t *testing.T) {
 	}
 }
 
+func TestLogQueryEngine_EmptyTailCacheFallsBackToDisk(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceID := int64(42)
+
+	tailCache := NewTailCache(10, 100) // empty for sourceID (ring == nil)
+	idxMgr := NewIndexManager(tmpDir)
+	defer idxMgr.Close()
+
+	chunkCfg := ChunkWriterConfig{
+		BaseDir:          tmpDir,
+		BlockTargetBytes: 1024,
+		FlushInterval:    1 * time.Second,
+		ZstdLevel:        zstd.SpeedFastest,
+		OnBlockFlushed: func(meta BlockMeta) {
+			_ = idxMgr.AppendBlock(meta)
+		},
+	}
+
+	chunkMgr, err := NewChunkWriterManager(chunkCfg)
+	if err != nil {
+		t.Fatalf("NewChunkWriterManager failed: %v", err)
+	}
+
+	baseTime := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	const totalDiskLines = 50
+	for i := 1; i <= totalDiskLines; i++ {
+		if err := chunkMgr.Write(model.LogEntry{
+			Timestamp: baseTime.Add(time.Duration(i) * time.Millisecond),
+			SourceID:  fmt.Sprintf("%d", sourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("disk line %04d", i)),
+		}); err != nil {
+			t.Fatalf("Write %d failed: %v", i, err)
+		}
+	}
+
+	if err := chunkMgr.Close(context.Background()); err != nil {
+		t.Fatalf("chunkMgr.Close failed: %v", err)
+	}
+	if err := idxMgr.Sync(); err != nil {
+		t.Fatalf("idxMgr.Sync failed: %v", err)
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: tailCache,
+	})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	const limit = 20
+	res, err := engine.Search(context.Background(), LogQuery{
+		SourceID: sourceID,
+		Limit:    limit,
+	})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+
+	if res.FromCache {
+		t.Errorf("expected FromCache == false, got true")
+	}
+	if res.ScannedBlocks <= 0 {
+		t.Errorf("expected ScannedBlocks > 0, got %d", res.ScannedBlocks)
+	}
+	if len(res.Entries) != limit {
+		t.Fatalf("expected %d entries, got %d", limit, len(res.Entries))
+	}
+	if !res.HasMore {
+		t.Errorf("expected HasMore == true")
+	}
+	if res.NextCursor == "" {
+		t.Errorf("expected NextCursor to be populated")
+	}
+
+	for idx, entry := range res.Entries {
+		expectedNum := totalDiskLines - idx
+		expectedLine := fmt.Sprintf("disk line %04d", expectedNum)
+		if entry.Line != expectedLine {
+			t.Fatalf("entry %d mismatch: exp %q, got %q", idx, expectedLine, entry.Line)
+		}
+	}
+}
+
+func TestLogQueryEngine_PartialTailCacheMergesWithDisk(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceID := int64(43)
+
+	// Capacity 100, while we only push 5 lines into RAM (< capacity and < limit)
+	tailCache := NewTailCache(10, 100)
+	idxMgr := NewIndexManager(tmpDir)
+	defer idxMgr.Close()
+
+	chunkCfg := ChunkWriterConfig{
+		BaseDir:          tmpDir,
+		BlockTargetBytes: 1024,
+		FlushInterval:    1 * time.Second,
+		ZstdLevel:        zstd.SpeedFastest,
+		OnBlockFlushed: func(meta BlockMeta) {
+			_ = idxMgr.AppendBlock(meta)
+		},
+	}
+
+	chunkMgr, err := NewChunkWriterManager(chunkCfg)
+	if err != nil {
+		t.Fatalf("NewChunkWriterManager failed: %v", err)
+	}
+
+	baseTime := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	const diskLines = 40
+	const ramLines = 5
+
+	// Older lines 1..40 reside on disk only
+	for i := 1; i <= diskLines; i++ {
+		if err := chunkMgr.Write(model.LogEntry{
+			Timestamp: baseTime.Add(time.Duration(i) * time.Millisecond),
+			SourceID:  fmt.Sprintf("%d", sourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("merged line %04d", i)),
+		}); err != nil {
+			t.Fatalf("Write %d failed: %v", i, err)
+		}
+	}
+
+	if err := chunkMgr.Close(context.Background()); err != nil {
+		t.Fatalf("chunkMgr.Close failed: %v", err)
+	}
+	if err := idxMgr.Sync(); err != nil {
+		t.Fatalf("idxMgr.Sync failed: %v", err)
+	}
+
+	// Newer lines 41..45 reside in TailCache only
+	for i := diskLines + 1; i <= diskLines+ramLines; i++ {
+		tailCache.Push(model.LogEntry{
+			Timestamp: baseTime.Add(time.Duration(i) * time.Millisecond),
+			SourceID:  fmt.Sprintf("%d", sourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("merged line %04d", i)),
+		})
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: tailCache,
+	})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	const limit = 20
+	res, err := engine.Search(context.Background(), LogQuery{
+		SourceID: sourceID,
+		Limit:    limit,
+	})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+
+	if res.FromCache {
+		t.Errorf("expected FromCache == false when disk blocks were scanned, got true")
+	}
+	if res.ScannedBlocks <= 0 {
+		t.Errorf("expected ScannedBlocks > 0, got %d", res.ScannedBlocks)
+	}
+	if len(res.Entries) != limit {
+		t.Fatalf("expected %d entries, got %d", limit, len(res.Entries))
+	}
+	if !res.HasMore {
+		t.Errorf("expected HasMore == true")
+	}
+	if res.NextCursor == "" {
+		t.Errorf("expected NextCursor to be populated")
+	}
+
+	// Verify seamless newest-first merge: 45..41 (TailCache) followed by 40..26 (disk)
+	total := diskLines + ramLines
+	for idx, entry := range res.Entries {
+		expectedNum := total - idx
+		expectedLine := fmt.Sprintf("merged line %04d", expectedNum)
+		if entry.Line != expectedLine {
+			t.Fatalf("entry %d mismatch: exp %q, got %q (ID: %s)", idx, expectedLine, entry.Line, entry.ID)
+		}
+	}
+
+	// Pure-cache source with < limit entries and no disk chunks still reports FromCache == true
+	pureCacheSourceID := int64(44)
+	for i := 1; i <= ramLines; i++ {
+		tailCache.Push(model.LogEntry{
+			Timestamp: baseTime.Add(time.Duration(i) * time.Millisecond),
+			SourceID:  fmt.Sprintf("%d", pureCacheSourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("pure cache line %04d", i)),
+		})
+	}
+
+	pureRes, err := engine.Search(context.Background(), LogQuery{
+		SourceID: pureCacheSourceID,
+		Limit:    limit,
+	})
+	if err != nil {
+		t.Fatalf("pure-cache Search failed: %v", err)
+	}
+	if !pureRes.FromCache {
+		t.Errorf("expected FromCache == true for pure-cache response, got false")
+	}
+	if pureRes.ScannedBlocks != 0 {
+		t.Errorf("expected ScannedBlocks == 0 for pure-cache response, got %d", pureRes.ScannedBlocks)
+	}
+	if len(pureRes.Entries) != ramLines {
+		t.Fatalf("expected %d entries, got %d", ramLines, len(pureRes.Entries))
+	}
+	if pureRes.HasMore {
+		t.Errorf("expected HasMore == false for pure-cache response")
+	}
+}
+
 func BenchmarkLogQueryEngine_1HourSingleSourceScan(b *testing.B) {
 	tmpDir := b.TempDir()
 	sourceID := int64(88)

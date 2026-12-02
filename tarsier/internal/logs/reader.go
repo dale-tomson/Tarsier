@@ -185,20 +185,11 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			}, nil
 		}
 
-		// If TailCache returned fewer than limit, and does not have older entries on disk
-		if !tailRes.HasMoreOlder {
-			return LogQueryResult{
-				Entries:       results,
-				NextCursor:    "",
-				HasMore:       false,
-				ScannedBlocks: 0,
-				FromCache:     true,
-			}, nil
-		}
-
-		// Otherwise, TailCache was partially exhausted (or older entries exist on disk).
-		// We keep whatever entries we got from TailCache, and continue reading disk.
+		// Otherwise, TailCache had <= limit entries (possibly 0); keep whatever
+		// entries we got from TailCache and fall through to disk to fill up to limit.
 	}
+
+	hadCacheResults := len(results) > 0
 
 	// 4. Tier 2 — Sparse .idx Pruning + Disk Block Streaming
 	neededFromDisk := limit + 1 - len(results)
@@ -389,7 +380,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		NextCursor:    nextCursor,
 		HasMore:       hasMore,
 		ScannedBlocks: scannedBlocks,
-		FromCache:     false,
+		FromCache:     scannedBlocks == 0 && hadCacheResults,
 	}, nil
 }
 
