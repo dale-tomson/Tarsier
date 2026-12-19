@@ -94,7 +94,7 @@ func main() {
 	collectors := bootstrapCollectors(ctx, cfg, store, ingestor, alerting.containerEvaluator, logsSubsystem.ingestor)
 	defer collectors.stop()
 
-	cleanupSubsystem, stopCleanup, err := bootstrapCleanup(ctx, cfg, store)
+	cleanupSubsystem, stopCleanup, err := bootstrapCleanup(ctx, cfg, store, sessions.PruneExpiredSessions)
 	if err != nil {
 		log.Fatalf("Fatal: %v", err)
 	}
