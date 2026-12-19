@@ -405,3 +405,70 @@ func TestChunkWriter_StorageCapCallbackOrErrorPropagation(t *testing.T) {
 		t.Errorf("expected permission error when writing to read-only directory, got nil")
 	}
 }
+
+func TestChunkWriterManager_SlowSteadySourceFlushesOnMaxAge(t *testing.T) {
+	dir := t.TempDir()
+	flushed := make(chan BlockMeta, 10)
+	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir:       dir,
+		FlushInterval: 100 * time.Millisecond,
+		OnBlockFlushed: func(meta BlockMeta) {
+			flushed <- meta
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(context.Background())
+
+	ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 6; i++ {
+		if err := mgr.Write(model.LogEntry{
+			Timestamp: ts.Add(time.Duration(i) * time.Millisecond),
+			SourceID:  "1",
+			Message:   []byte("steady line"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	select {
+	case <-flushed:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected steady source to flush after max age")
+	}
+}
+
+func TestChunkWriterManager_FlushErrorsCounted(t *testing.T) {
+	dir := t.TempDir()
+	// Occupy the source directory path with a regular file so MkdirAll fails on flush.
+	if err := os.WriteFile(filepath.Join(dir, "5"), []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir:       dir,
+		FlushInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(context.Background())
+
+	if err := mgr.Write(model.LogEntry{
+		Timestamp: time.Now().UTC(),
+		SourceID:  "5",
+		Message:   []byte("line"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.FlushErrors() > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected idle flush failure to increment FlushErrors")
+}
