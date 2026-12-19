@@ -1424,6 +1424,8 @@ v-text="ctxEntry.level.toUpperCase()">
                     <td>
                       <small v-text="(r.channels || []).join(', ')">
                       </small>
+                      <span v-if="r.channel_warnings && r.channel_warnings.length" class="badge badge-warning" style="display:block;margin-top:0.2rem;font-size:0.65rem;white-space:normal;" v-text="alertsView.ruleChannelWarning(r) || 'Channel not configured'">
+                      </span>
                     </td>
                     <td>
                       <span :class="'status-pill status-' + (r.live_state || 'ok')">
@@ -1988,6 +1990,8 @@ v-text="ctxEntry.level.toUpperCase()">
                         >Not Configured in tarsier.yaml</span>
                       </label>
                     </div>
+                    <small v-if="alertsView.selectedChannelsWarning()" style="color:#b45309;display:block;margin-top:0.5rem;" v-text="alertsView.selectedChannelsWarning()">
+                    </small>
                   </div>
 
                   <footer class="wizard-footer">

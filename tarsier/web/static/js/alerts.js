@@ -197,6 +197,7 @@
       historyEvents: [],
       availableContainers: [],
       channelStatus: { email: false, discord: false },
+      configuredChannels: [],
       ruleSearch: '',
       activeTab: 'rules',
       historyLimit: 25,
@@ -376,19 +377,37 @@
 
       async fetchChannelStatus() {
         try {
-          const cfg = await store.apiFetch('/api/v1/system/config');
-          if (cfg && cfg.notifiers) {
-            this.channelStatus.email = !!(cfg.notifiers.email && cfg.notifiers.email.enabled);
-            this.channelStatus.discord = !!(cfg.notifiers.discord && cfg.notifiers.discord.enabled);
-            if (!this.isEditing && this.modalOpen && !channelAutoPrefilled) {
-              if (!this.channelStatus.email && this.channelStatus.discord) {
-                this.ruleForm.channels.email = false;
-                this.ruleForm.channels.discord = true;
-              }
-              channelAutoPrefilled = true;
+          const d = await store.apiFetch('/api/v1/alerts/channels');
+          const list = d && Array.isArray(d.configured) ? d.configured : [];
+          this.configuredChannels = list;
+          this.channelStatus.email = list.includes('email');
+          this.channelStatus.discord = list.includes('discord');
+          if (!this.isEditing && this.modalOpen && !channelAutoPrefilled) {
+            if (!this.channelStatus.email && this.channelStatus.discord) {
+              this.ruleForm.channels.email = false;
+              this.ruleForm.channels.discord = true;
             }
+            channelAutoPrefilled = true;
           }
         } catch (_) {}
+      },
+
+      ruleChannelWarning(r) {
+        const channels = Array.isArray(r.channels) ? r.channels : [];
+        const configured = this.configuredChannels || [];
+        const missing = channels.filter(ch => !configured.includes(String(ch).toLowerCase()));
+        if (!channels.length) return '';
+        if (!missing.length) return '';
+        return 'Not configured: ' + missing.join(', ');
+      },
+
+      selectedChannelsWarning() {
+        const f = this.ruleForm;
+        const selected = ['email', 'discord'].filter(k => f.channels && f.channels[k]);
+        const configured = this.configuredChannels || [];
+        const missing = selected.filter(ch => !configured.includes(ch));
+        if (!missing.length) return '';
+        return 'Selected channel(s) not configured: ' + missing.join(', ') + '. Alerts will not be delivered to them.';
       },
 
       isContainerTarget(t) {
@@ -418,9 +437,9 @@
             f.target = 'container:*';
           }
           if (!this.isEditing && !this.customForSecEntered) {
-            if (f.kind === 'log' && Number(f.for_sec) === 30) {
+            if ((f.kind === 'log' || f.kind === 'container') && Number(f.for_sec) === 30) {
               f.for_sec = 0;
-            } else if (prevKind === 'log' && f.kind !== 'log' && Number(f.for_sec) === 0) {
+            } else if (prevKind !== 'metric' && f.kind === 'metric' && Number(f.for_sec) === 0) {
               f.for_sec = 30;
             }
           }
