@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -195,7 +196,7 @@ func (s *Server) handleExportRules(w http.ResponseWriter, r *http.Request) {
 
 	rules, err := s.ruleStore.ListRules(r.Context())
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+		writeInternalError(w, r, "query_failed", "failed to list alert rules", err)
 		return
 	}
 
@@ -284,7 +285,7 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 
 	events, err := s.ruleStore.ListAlertEvents(r.Context(), filter)
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+		writeInternalError(w, r, "query_failed", "failed to get alert rule", err)
 		return
 	}
 
@@ -320,7 +321,8 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	if err := s.dispatcher.SendTest(ctx, channel); err != nil {
-		auth.WriteJSONError(w, http.StatusBadGateway, "test_failed", err.Error())
+		log.Printf("[api] %s %s (test_failed): %v", r.Method, r.URL.Path, err)
+		auth.WriteJSONError(w, http.StatusBadGateway, "test_failed", "failed to send test notification")
 		return
 	}
 

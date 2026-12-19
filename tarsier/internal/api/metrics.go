@@ -164,7 +164,7 @@ func (s *Server) handleHostMetrics(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to query metrics", err)
 		return
 	}
 
@@ -314,7 +314,7 @@ func (s *Server) handleDailySummary(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "summary_error", err.Error())
+		writeInternalError(w, r, "summary_error", "failed to build daily summary", err)
 		return
 	}
 
@@ -433,7 +433,7 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "history_error", err.Error())
+		writeInternalError(w, r, "history_error", "failed to load daily history", err)
 		return
 	}
 

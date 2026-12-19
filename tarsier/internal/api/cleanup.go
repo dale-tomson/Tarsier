@@ -162,7 +162,7 @@ func (s *Server) handleCleanupHistory(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.configDB.RO.QueryContext(r.Context(), query, limit)
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", fmt.Sprintf("failed to query history: %v", err))
+		writeInternalError(w, r, "query_error", "failed to query cleanup history", err)
 		return
 	}
 	defer rows.Close()
@@ -234,7 +234,7 @@ func (s *Server) handleCleanupReport(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "report not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to load cleanup report", err)
 		return
 	}
 
@@ -266,7 +266,7 @@ func (s *Server) handleCleanupRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("[api] cleanup run failed: %v", err)
-		auth.WriteJSONError(w, http.StatusInternalServerError, "execution_error", err.Error())
+		writeInternalError(w, r, "execution_error", "failed to run cleanup", err)
 		return
 	}
 

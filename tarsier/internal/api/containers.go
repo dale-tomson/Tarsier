@@ -134,7 +134,7 @@ func (s *Server) handleContainersList(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to list containers", err)
 		return
 	}
 
@@ -318,7 +318,7 @@ func (s *Server) handleContainerDetail(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "container not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to load container details", err)
 		return
 	}
 

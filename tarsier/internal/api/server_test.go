@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -714,5 +715,39 @@ func TestFrontendBundle_SizeBudgetUnder100KB(t *testing.T) {
 
 	if totalGzipBytes > maxBudgetBytes {
 		t.Fatalf("total gzipped UI bundle (%d bytes) exceeds 100 KB budget (%d bytes)", totalGzipBytes, maxBudgetBytes)
+	}
+}
+
+func TestAPIHandlers_DoNotLeakInternalErrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/rules", nil)
+	writeInternalError(rec, req, "query_failed", "failed to list alert rules", fmt.Errorf("sqlite3: no such table: alert_rule"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	body := strings.ToLower(rec.Body.String())
+	for _, leaked := range []string{"sqlite", "no such table", "alert_rule"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("response leaked %q: %s", leaked, rec.Body.String())
+		}
+	}
+}
+
+func TestAlertsAPI_ListRulesDoesNotLeakDBError(t *testing.T) {
+	srv, store, _, _ := setupAlertsTestServer(t)
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/rules", nil)
+	rec := httptest.NewRecorder()
+	srv.handleListRules(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	body := strings.ToLower(rec.Body.String())
+	for _, leaked := range []string{"sqlite", "no such table", "database is closed"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("response leaked %q: %s", leaked, rec.Body.String())
+		}
 	}
 }
