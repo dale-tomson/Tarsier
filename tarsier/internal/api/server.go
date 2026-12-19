@@ -141,7 +141,11 @@ func NewServer(sc ServerConfig) (*Server, error) {
 
 	var authHandlers *auth.Handlers
 	if sc.Auth != nil && sc.Sessions != nil && sc.Limiter != nil {
-		authHandlers = auth.NewHandlers(sc.Auth, sc.Sessions, sc.Limiter, sc.Config.Server.BaseURL)
+		trustedProxies, err := auth.ParseTrustedProxies(sc.Config.Server.TrustedProxies)
+		if err != nil {
+			return nil, fmt.Errorf("parse trusted proxies: %w", err)
+		}
+		authHandlers = auth.NewHandlers(sc.Auth, sc.Sessions, sc.Limiter, sc.Config.Server.BaseURL, trustedProxies)
 	}
 
 	queryCache := NewQueryCache(256, 3*time.Second)
@@ -192,7 +196,6 @@ func (s *Server) setupRoutes() {
 	// Global Middlewares
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.CleanPath)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Compress(5))
 	r.Use(maxBytesMiddleware(1 << 20)) // 1 MB request body limit
 

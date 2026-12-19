@@ -16,9 +16,10 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen   string `yaml:"listen" json:"listen"`
-	BaseURL  string `yaml:"base_url" json:"base_url"`
-	Timezone string `yaml:"timezone" json:"timezone"`
+	Listen         string   `yaml:"listen" json:"listen"`
+	BaseURL        string   `yaml:"base_url" json:"base_url"`
+	Timezone       string   `yaml:"timezone" json:"timezone"`
+	TrustedProxies []string `yaml:"trusted_proxies" json:"trusted_proxies"`
 }
 
 type AuthConfig struct {
@@ -417,6 +418,7 @@ func (c *Config) Sanitized() *Config {
 	cp := *c
 
 	// Deep copy slices and pointers
+	cp.Server.TrustedProxies = append([]string(nil), c.Server.TrustedProxies...)
 	if c.Host.Enabled != nil {
 		b := *c.Host.Enabled
 		cp.Host.Enabled = &b

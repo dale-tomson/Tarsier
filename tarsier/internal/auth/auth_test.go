@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,7 +70,7 @@ func TestLogin_SuccessAndSessionLifecycle(t *testing.T) {
 		Lockout:     15 * time.Minute,
 	})
 
-	handlers := auth.NewHandlers(authenticator, sessionStore, limiter, "http://localhost:8080")
+	handlers := auth.NewHandlers(authenticator, sessionStore, limiter, "http://localhost:8080", nil)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/login", handlers.LoginHandler)
@@ -329,7 +330,7 @@ func TestRateLimiter_LockoutAndReset(t *testing.T) {
 		Clock:       nowFn,
 	})
 
-	handlers := auth.NewHandlers(authenticator, sessionStore, limiter, "http://localhost:8080")
+	handlers := auth.NewHandlers(authenticator, sessionStore, limiter, "http://localhost:8080", nil)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/login", handlers.LoginHandler)
@@ -449,7 +450,7 @@ func TestRequireAuth_Middleware(t *testing.T) {
 		t.Fatalf("failed to create session store: %v", err)
 	}
 
-	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{}), "")
+	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{}), "", nil)
 
 	protectedHandler := handlers.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, ok := auth.UserFromContext(r.Context())
@@ -541,38 +542,70 @@ func TestRequireAuth_Middleware(t *testing.T) {
 	}
 }
 
+func mustParseProxies(t *testing.T, entries ...string) []*net.IPNet {
+	t.Helper()
+	proxies, err := auth.ParseTrustedProxies(entries)
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies(%v) failed: %v", entries, err)
+	}
+	return proxies
+}
+
 // 6. TestClientIP_Extraction:
-// - Tests IP parsing from RemoteAddr, X-Forwarded-For, and X-Real-IP.
+// - Tests IP parsing from RemoteAddr, X-Forwarded-For, and X-Real-IP with trusted proxy gating.
 func TestClientIP_Extraction(t *testing.T) {
 	tests := []struct {
-		name       string
-		remoteAddr string
-		headers    map[string]string
-		expected   string
+		name           string
+		remoteAddr     string
+		trustedProxies []string
+		headers        map[string]string
+		expected       string
 	}{
 		{
 			name:       "remote addr with port",
 			remoteAddr: "192.168.1.50:54321",
-			headers:    nil,
 			expected:   "192.168.1.50",
 		},
 		{
-			name:       "x-forwarded-for single",
-			remoteAddr: "10.0.0.1:1234",
-			headers:    map[string]string{"X-Forwarded-For": "203.0.113.195"},
-			expected:   "203.0.113.195",
+			name:       "untrusted peer ignores headers",
+			remoteAddr: "203.0.113.5:12345",
+			headers:    map[string]string{"X-Forwarded-For": "1.2.3.4", "X-Real-IP": "5.6.7.8"},
+			expected:   "203.0.113.5",
 		},
 		{
-			name:       "x-forwarded-for multiple takes leftmost",
-			remoteAddr: "10.0.0.1:1234",
-			headers:    map[string]string{"X-Forwarded-For": "203.0.113.195, 70.41.3.18, 150.172.238.178"},
-			expected:   "203.0.113.195",
+			name:           "untrusted peer outside configured CIDR ignores headers",
+			remoteAddr:     "203.0.113.5:12345",
+			trustedProxies: []string{"10.0.0.0/8"},
+			headers:        map[string]string{"X-Forwarded-For": "1.2.3.4"},
+			expected:       "203.0.113.5",
 		},
 		{
-			name:       "x-real-ip fallback",
-			remoteAddr: "10.0.0.1:1234",
-			headers:    map[string]string{"X-Real-IP": "198.51.100.1"},
-			expected:   "198.51.100.1",
+			name:           "trusted proxy x-forwarded-for single",
+			remoteAddr:     "10.0.0.2:443",
+			trustedProxies: []string{"10.0.0.0/8"},
+			headers:        map[string]string{"X-Forwarded-For": "198.51.100.7, 10.0.0.1"},
+			expected:       "198.51.100.7",
+		},
+		{
+			name:           "trusted proxy ignores prepended spoofed entry",
+			remoteAddr:     "10.0.0.2:443",
+			trustedProxies: []string{"10.0.0.0/8"},
+			headers:        map[string]string{"X-Forwarded-For": "1.2.3.4, 198.51.100.7, 10.0.0.1"},
+			expected:       "198.51.100.7",
+		},
+		{
+			name:           "trusted proxy x-real-ip fallback",
+			remoteAddr:     "10.0.0.2:443",
+			trustedProxies: []string{"10.0.0.0/8"},
+			headers:        map[string]string{"X-Real-IP": "198.51.100.1"},
+			expected:       "198.51.100.1",
+		},
+		{
+			name:           "trusted proxy all trusted hops falls back to peer",
+			remoteAddr:     "10.0.0.2:443",
+			trustedProxies: []string{"10.0.0.0/8"},
+			headers:        map[string]string{"X-Forwarded-For": "10.0.0.1"},
+			expected:       "10.0.0.2",
 		},
 	}
 
@@ -583,11 +616,92 @@ func TestClientIP_Extraction(t *testing.T) {
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
-			ip := auth.ExtractClientIP(req)
+			proxies := mustParseProxies(t, tc.trustedProxies...)
+			ip := auth.ExtractClientIP(req, proxies)
 			if ip != tc.expected {
 				t.Errorf("expected %q, got %q", tc.expected, ip)
 			}
 		})
+	}
+}
+
+func TestParseTrustedProxies_Invalid(t *testing.T) {
+	for _, entry := range []string{"not-an-ip", "10.0.0.0/33", "999.1.1.1"} {
+		if _, err := auth.ParseTrustedProxies([]string{entry}); err == nil {
+			t.Errorf("expected error for %q, got nil", entry)
+		}
+	}
+}
+
+func TestLoginHandler_SpoofedHeaderCannotBypassLockout(t *testing.T) {
+	store := setupTestStore(t)
+	authenticator, secret := setupTestAuthenticator(t, "admin", "correct-password")
+	sessionStore, err := auth.NewSessionStore(auth.SessionConfig{
+		ConfigDB: store.Config,
+		Secret:   secret,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionStore failed: %v", err)
+	}
+	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{
+		MaxAttempts: auth.DefaultMaxAttempts,
+		Lockout:     auth.DefaultLockout,
+	}), "", nil)
+
+	badPayload := `{"username":"admin","password":"wrong-password"}`
+	for i := 0; i < auth.DefaultMaxAttempts; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(badPayload))
+		req.RemoteAddr = "203.0.113.50:12345"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+		rec := httptest.NewRecorder()
+		handlers.LoginHandler(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correct-password"}`))
+	req.RemoteAddr = "203.0.113.50:12345"
+	req.Header.Set("X-Forwarded-For", "198.51.100.200")
+	rec := httptest.NewRecorder()
+	handlers.LoginHandler(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after lockout, got %d", rec.Code)
+	}
+}
+
+func TestLoginHandler_PerUsernameLockoutAcrossIPs(t *testing.T) {
+	store := setupTestStore(t)
+	authenticator, secret := setupTestAuthenticator(t, "admin", "correct-password")
+	sessionStore, err := auth.NewSessionStore(auth.SessionConfig{
+		ConfigDB: store.Config,
+		Secret:   secret,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionStore failed: %v", err)
+	}
+	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{
+		MaxAttempts: auth.DefaultMaxAttempts,
+		Lockout:     auth.DefaultLockout,
+	}), "", nil)
+
+	badPayload := `{"username":"admin","password":"wrong-password"}`
+	for i := 0; i < auth.DefaultMaxAttempts; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(badPayload))
+		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:12345", i+1)
+		rec := httptest.NewRecorder()
+		handlers.LoginHandler(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correct-password"}`))
+	req.RemoteAddr = "198.51.100.99:12345"
+	rec := httptest.NewRecorder()
+	handlers.LoginHandler(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for locked username from new IP, got %d", rec.Code)
 	}
 }
 
@@ -632,7 +746,7 @@ func TestLoginHandler_MaxBytesReader(t *testing.T) {
 		ConfigDB: store.Config,
 		Secret:   secret,
 	})
-	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{}), "")
+	handlers := auth.NewHandlers(authenticator, sessionStore, auth.NewRateLimiter(auth.RateLimiterConfig{}), "", nil)
 
 	// 5 KB payload
 	largeJSON := fmt.Sprintf(`{"username":"admin","password":"%s"}`, strings.Repeat("A", 5000))

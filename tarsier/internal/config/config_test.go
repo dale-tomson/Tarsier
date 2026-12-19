@@ -747,3 +747,30 @@ func TestValidateCronFieldCases(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateConfig_TrustedProxies(t *testing.T) {
+	cases := []struct {
+		name    string
+		proxies []string
+		wantErr bool
+	}{
+		{"empty", nil, false},
+		{"valid ip", []string{"10.0.0.5"}, false},
+		{"valid cidr", []string{"10.0.0.0/8", "2001:db8::/32"}, false},
+		{"invalid ip", []string{"not-an-ip"}, true},
+		{"invalid cidr", []string{"10.0.0.0/33"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.Server.TrustedProxies = tc.proxies
+			err := Validate(cfg)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %v, got nil", tc.proxies)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %v: %v", tc.proxies, err)
+			}
+		})
+	}
+}
