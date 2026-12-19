@@ -264,3 +264,23 @@ func TestReconcileDockerContainers_MarksAbsentDestroyed(t *testing.T) {
 		t.Errorf("expected c-gone status 'destroyed', got %q", goneStatus)
 	}
 }
+
+func TestWarnInsecureListen(t *testing.T) {
+	cases := []struct {
+		listen  string
+		baseURL string
+		want    bool
+	}{
+		{"127.0.0.1:8080", "", false},
+		{"[::1]:8080", "", false},
+		{":8080", "https://tarsier.example.com", false},
+		{":8080", "", true},
+		{"0.0.0.0:8080", "http://example.com", true},
+	}
+	for _, tc := range cases {
+		got := warnInsecureListen(tc.listen, tc.baseURL)
+		if (got != "") != tc.want {
+			t.Errorf("warnInsecureListen(%q, %q) = %q, want warning=%v", tc.listen, tc.baseURL, got, tc.want)
+		}
+	}
+}

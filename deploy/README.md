@@ -108,6 +108,19 @@ To monitor the physical Linux host's CPU, RAM, storage disks, and network interf
 
 *(On macOS or Windows Docker Desktop / OrbStack / Colima, leave these commented out. Tarsier monitors container stats and VM metrics automatically without host path mounts).*
 
+### 4. Non-Root Container and File Ownership
+The container runs as a non-root user with all Linux capabilities dropped. The installer sets `TARSIER_UID`/`TARSIER_GID` in `.env` to your host user IDs and detects `DOCKER_GID` from `/var/run/docker.sock`.
+
+For manual installs or existing deployments upgrading from a root container, make sure the non-root UID can write `./data` and read the Docker socket:
+
+```bash
+chown -R "$(id -u):$(id -g)" ./data
+stat -c '%g' /var/run/docker.sock   # set DOCKER_GID to this value in .env
+```
+
+### 5. TLS Reverse Proxy
+The published port binds to `127.0.0.1` by default. Place Tarsier behind a TLS-terminating reverse proxy and set `server.base_url` to your `https://` URL before exposing it remotely. Set `TARSIER_BIND=0.0.0.0` in `.env` only on a trusted LAN or VPN.
+
 ---
 
 ## Maintenance & Operations

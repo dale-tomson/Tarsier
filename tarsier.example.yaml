@@ -29,6 +29,13 @@ server:
   # Default: ":8080"
   listen: ":8080"
 
+  # Reverse proxy IPs or CIDRs whose X-Forwarded-For / X-Real-IP headers are trusted.
+  # Forwarding headers from any other peer are ignored. Example:
+  # trusted_proxies:
+  #   - "127.0.0.1/32"
+  #   - "10.0.0.0/8"
+  trusted_proxies: []
+
   # Canonical external URL where Tarsier is accessible.
   # Used for generating clickable links in outgoing email/Discord alert notifications
   # and pre-cleanup digest reports. Leave empty or set to your public domain/IP.

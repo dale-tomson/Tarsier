@@ -3,10 +3,17 @@ services:
     image: ghcr.io/dale-tomson/tarsier:${TARSIER_VERSION:-latest}
     container_name: tarsier
     restart: unless-stopped
-    pid: host
-    user: "0:0"
+    # Run as a non-root UID/GID that can write the mounted data directory.
+    # Defaults to 65532 (distroless nonroot); set TARSIER_UID/TARSIER_GID to your
+    # host user (or chown the data directory) if using a host bind mount.
+    user: "${TARSIER_UID:-65532}:${TARSIER_GID:-65532}"
     read_only: true
     mem_limit: 256m
+    cap_drop:
+      - ALL
+    # Supplementary group granting read access to the Docker socket.
+    group_add:
+      - "${DOCKER_GID:-999}"
     security_opt:
       - no-new-privileges:true
     env_file:
@@ -33,8 +40,10 @@ services:
       SMTP_TO: ${SMTP_TO:-admin@example.com}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+    # Bound to localhost by default. Expose remotely only via a TLS-terminating
+    # reverse proxy, or set TARSIER_BIND=0.0.0.0 for a trusted LAN/VPN.
     ports:
-      - "${TARSIER_PORT:-8080}:8080"
+      - "${TARSIER_BIND:-127.0.0.1}:${TARSIER_PORT:-8080}:8080"
     volumes:
       # Mount configuration file (defaults to ./tarsier.yaml or custom file from .env)
       - ${TARSIER_CONFIG_FILE:-./tarsier.yaml}:/config/tarsier.yaml:ro

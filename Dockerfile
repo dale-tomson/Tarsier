@@ -1,5 +1,5 @@
 # Stage 1: Build static multi-arch binary natively on host architecture
-ARG GO_VERSION=alpine
+ARG GO_VERSION=1.27-alpine
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS builder
 
 RUN apk add --no-cache ca-certificates tzdata git
@@ -39,7 +39,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -o /build/bin/tarsier ./cmd/tarsier
 
 # Stage 2: Minimal distroless container runtime
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 ENV GOMEMLIMIT=200MiB
 ENV GODEBUG=madvdontneed=1
