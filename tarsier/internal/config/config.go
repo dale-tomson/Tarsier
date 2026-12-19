@@ -1,5 +1,7 @@
 package config
 
+import "net/url"
+
 // Config represents the complete Tarsier configuration schema.
 type Config struct {
 	Server    ServerConfig    `yaml:"server" json:"server"`
@@ -460,6 +462,10 @@ func (c *Config) Sanitized() *Config {
 		cp.Notifiers.Discord.WebhookURL = "********"
 	}
 
+	if cp.Heartbeat.URL != "" {
+		cp.Heartbeat.URL = redactURL(cp.Heartbeat.URL)
+	}
+
 	if c.Cleanup.Report.Enabled != nil {
 		b := *c.Cleanup.Report.Enabled
 		cp.Cleanup.Report.Enabled = &b
@@ -467,4 +473,15 @@ func (c *Config) Sanitized() *Config {
 	cp.Cleanup.Report.Channels = append([]string(nil), c.Cleanup.Report.Channels...)
 
 	return &cp
+}
+
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "********"
+	}
+	return u.Scheme + "://" + u.Host + "/********"
 }

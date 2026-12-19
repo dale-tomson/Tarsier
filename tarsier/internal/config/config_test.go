@@ -774,3 +774,29 @@ func TestValidateConfig_TrustedProxies(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigSanitized_RedactsHeartbeatURL(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"healthchecks url", "https://hc-ping.com/1234-secret-uuid", "https://hc-ping.com/********"},
+		{"path and query", "https://uptime.example.com/api/push/abc?status=up", "https://uptime.example.com/********"},
+		{"empty", "", ""},
+		{"invalid", "://invalid-url", "********"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.Heartbeat.URL = tc.raw
+			sanitized := cfg.Sanitized()
+			if sanitized.Heartbeat.URL != tc.want {
+				t.Errorf("Sanitized Heartbeat.URL = %q, want %q", sanitized.Heartbeat.URL, tc.want)
+			}
+			if cfg.Heartbeat.URL != tc.raw {
+				t.Errorf("original Heartbeat.URL mutated: got %q, want %q", cfg.Heartbeat.URL, tc.raw)
+			}
+		})
+	}
+}
