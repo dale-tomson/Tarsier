@@ -32,6 +32,7 @@ type logWindowState struct {
 	hits        []int64  // match timestamps in epoch seconds, capped at min(threshold, 10000)
 	sampleLines []string // up to 2 recent matching lines truncated to 512 bytes
 	breached    bool     // tracks whether this window is currently in breached state
+	seededAt    int64    // restore timestamp; recovery waits one WindowSec
 }
 
 // LogEvaluator taps the log ingestion stream to evaluate log pattern alert rules.
@@ -58,6 +59,35 @@ func NewLogEvaluator(cache *RuleCache, resolver SourceResolver, sink Observation
 		clock:    clock,
 		tapChan:  make(chan model.LogEntry, 2048),
 		windows:  make(map[logWindowKey]*logWindowState),
+	}
+}
+
+// SeedFromState marks restored firing/pending log targets as breached so they
+// resolve after one empty window following a restart.
+func (e *LogEvaluator) SeedFromState(states []RuleTargetState) {
+	if e.cache == nil {
+		return
+	}
+	snap := e.cache.Snapshot()
+	if snap == nil {
+		return
+	}
+
+	seededAt := e.clock.Now().UTC().Unix()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, st := range states {
+		if st.State != StateFiring && st.State != StatePending {
+			continue
+		}
+		rule := snap.ByID[st.RuleID]
+		if rule == nil || rule.Kind != "log" || rule.LogCond == nil {
+			continue
+		}
+		key := logWindowKey{ruleID: st.RuleID, sourceName: st.Target}
+		if _, exists := e.windows[key]; !exists {
+			e.windows[key] = &logWindowState{breached: true, seededAt: seededAt}
+		}
 	}
 }
 
@@ -199,6 +229,7 @@ func (e *LogEvaluator) ProcessEntry(ctx context.Context, entry model.LogEntry) {
 		wasBreached := st.breached
 		if shouldFire {
 			st.breached = true
+			st.seededAt = 0
 		}
 		samplesCopy := make([]string, len(st.sampleLines))
 		copy(samplesCopy, st.sampleLines)
@@ -275,10 +306,15 @@ func (e *LogEvaluator) SweepWindows(ctx context.Context) {
 		st.hits = pruned
 
 		if st.breached && validCount >= cond.Threshold {
+			st.seededAt = 0
 			samplesCopy := make([]string, len(st.sampleLines))
 			copy(samplesCopy, st.sampleLines)
 			observations = append(observations, buildLogBreachObservation(rule, key.sourceName, validCount, samplesCopy, nowTime))
 		} else if st.breached && validCount < cond.Threshold {
+			if st.seededAt > 0 && nowSec-st.seededAt < int64(cond.WindowSec) {
+				continue
+			}
+			st.seededAt = 0
 			st.breached = false
 			st.sampleLines = nil
 

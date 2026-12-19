@@ -534,7 +534,7 @@ func TestRuleStore_CRUDAndCap(t *testing.T) {
 			Enabled:       true,
 			Severity:      "info",
 			Target:        "host",
-			ConditionJSON: `{"metric":"load1","operator":">","threshold":5}`,
+			ConditionJSON: `{"metric":"load_1m","operator":">","threshold":5}`,
 			Channels:      []string{"discord"},
 		})
 		if err != nil {
@@ -547,7 +547,7 @@ func TestRuleStore_CRUDAndCap(t *testing.T) {
 		Kind:          "metric",
 		Severity:      "info",
 		Target:        "host",
-		ConditionJSON: `{"metric":"load1","operator":">","threshold":5}`,
+		ConditionJSON: `{"metric":"load_1m","operator":">","threshold":5}`,
 		Channels:      []string{"discord"},
 	})
 	if !errors.Is(capErr, ErrRuleCapExceeded) {
@@ -820,20 +820,22 @@ func TestValidateRuleWrite(t *testing.T) {
 			errContains: []string{"load_1m", ">= 0"},
 		},
 		{
-			name: "unknown metric negative passes",
+			name: "unknown metric rejected",
 			rule: AlertRule{
 				Kind:          "metric",
 				ConditionJSON: `{"metric":"custom_temperature_c","operator":"<","threshold":-10}`,
 			},
-			wantErr: false,
+			wantErr:     true,
+			errContains: []string{"unknown metric", "custom_temperature_c"},
 		},
 		{
-			name: "unknown metric above 100 passes",
+			name: "unknown metric above 100 rejected",
 			rule: AlertRule{
 				Kind:          "metric",
 				ConditionJSON: `{"metric":"custom_queue_depth","operator":">","threshold":500}`,
 			},
-			wantErr: false,
+			wantErr:     true,
+			errContains: []string{"unknown metric", "custom_queue_depth"},
 		},
 		{
 			name: "non-metric rule skips threshold validation",
@@ -1062,7 +1064,7 @@ func TestRuleIDsToPurge(t *testing.T) {
 					6: mkCompiled(6, true, 0, t0), // newly added
 				},
 			},
-			want: []int64{1, 2, 3, 4},
+			want: []int64{1, 2, 3},
 		},
 	}
 
@@ -1078,5 +1080,33 @@ func TestRuleIDsToPurge(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// UpdatedAt/severity/cooldown-only changes must not purge active state.
+	oldSet := &RuleSet{ByID: map[int64]*CompiledRule{1: mkCompiled(1, true, 0, t0)}}
+	newRule := mkCompiled(1, true, 0, t0.Add(time.Minute))
+	newRule.Severity = "critical"
+	newRule.CooldownSec = 60
+	newSet := &RuleSet{ByID: map[int64]*CompiledRule{1: newRule}}
+	if got := RuleIDsToPurge(oldSet, newSet); len(got) != 0 {
+		t.Fatalf("metadata-only edit purged state: %v", got)
+	}
+}
+
+func TestValidateRuleWriteRejectsUnknownMetrics(t *testing.T) {
+	valid := []string{"cpu_pct", "host_cpu_pct", "container_mem_pct", "load_1m", "net_rx_bps", "log_evaluator_dropped_total"}
+	for _, m := range valid {
+		rule := AlertRule{Kind: "metric", ConditionJSON: fmt.Sprintf(`{"metric":%q,"operator":">","threshold":1}`, m)}
+		if err := ValidateRuleWrite(rule); err != nil {
+			t.Errorf("metric %q should be valid, got %v", m, err)
+		}
+	}
+	invalid := []string{"cpu_percent", "foo_bar"}
+	for _, m := range invalid {
+		rule := AlertRule{Kind: "metric", ConditionJSON: fmt.Sprintf(`{"metric":%q,"operator":">","threshold":1}`, m)}
+		err := ValidateRuleWrite(rule)
+		if err == nil || !strings.Contains(err.Error(), "unknown metric") {
+			t.Errorf("metric %q: expected unknown metric error, got %v", m, err)
+		}
 	}
 }

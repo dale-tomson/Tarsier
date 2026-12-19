@@ -47,6 +47,7 @@ type ServerConfig struct {
 	ReportBuilder   *cleanup.ReportBuilder
 	Deliverer       *cleanup.ReportDeliverer
 	Maintainer      *cleanup.DatabaseMaintainer
+	LogDroppedFunc  func() uint64
 	ConfigPath      string
 	Version         string
 }
@@ -59,16 +60,17 @@ func (defaultServerClock) Now() time.Time {
 
 // SystemHealthResponse describes system operational state and memory metrics.
 type SystemHealthResponse struct {
-	Status         string                 `json:"status"`
-	Version        string                 `json:"version"`
-	GoVersion      string                 `json:"go_version"`
-	UptimeSeconds  int64                  `json:"uptime_seconds"`
-	StartedAt      string                 `json:"started_at"`
-	Databases      map[string]DBHealth    `json:"databases"`
-	Memory         MemoryHealth           `json:"memory"`
-	Heartbeat      *alert.HeartbeatStatus `json:"heartbeat,omitempty"`
-	Storage        *StorageHealth         `json:"storage,omitempty"`
-	CleanupWarning *CleanupWarningStatus  `json:"cleanup_warning,omitempty"`
+	Status              string                 `json:"status"`
+	Version             string                 `json:"version"`
+	GoVersion           string                 `json:"go_version"`
+	UptimeSeconds       int64                  `json:"uptime_seconds"`
+	StartedAt           string                 `json:"started_at"`
+	Databases           map[string]DBHealth    `json:"databases"`
+	Memory              MemoryHealth           `json:"memory"`
+	Heartbeat           *alert.HeartbeatStatus `json:"heartbeat,omitempty"`
+	Storage             *StorageHealth         `json:"storage,omitempty"`
+	CleanupWarning      *CleanupWarningStatus  `json:"cleanup_warning,omitempty"`
+	LogEvaluatorDropped uint64                 `json:"log_evaluator_dropped"`
 }
 
 // DBHealth describes SQLite database file status.
@@ -109,6 +111,7 @@ type Server struct {
 	reportBuilder       *cleanup.ReportBuilder
 	deliverer           *cleanup.ReportDeliverer
 	maintainer          *cleanup.DatabaseMaintainer
+	logDroppedFunc      func() uint64
 	configPath          string
 	authHandlers        *auth.Handlers
 	assets              *AssetsHandler
@@ -171,6 +174,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		reportBuilder:       sc.ReportBuilder,
 		deliverer:           sc.Deliverer,
 		maintainer:          sc.Maintainer,
+		logDroppedFunc:      sc.LogDroppedFunc,
 		configPath:          sc.ConfigPath,
 		authHandlers:        authHandlers,
 		assets:              assets,
@@ -231,6 +235,7 @@ func (s *Server) setupRoutes() {
 				authGroup.Delete("/alerts/rules/{id}", s.handleDeleteRule)
 				authGroup.Post("/alerts/rules/{id}/enable", s.handleEnableRule)
 				authGroup.Post("/alerts/rules/{id}/disable", s.handleDisableRule)
+				authGroup.Get("/alerts/channels", s.handleGetAlertChannels)
 				authGroup.Get("/alerts/templates", s.handleGetTemplates)
 				authGroup.Post("/alerts/rules/preview", s.handlePreviewRule)
 				authGroup.Get("/alerts/rules/export", s.handleExportRules)
@@ -327,6 +332,9 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 		Heartbeat:      hbStatus,
 		Storage:        storage,
 		CleanupWarning: warning,
+	}
+	if s.logDroppedFunc != nil {
+		resp.LogEvaluatorDropped = s.logDroppedFunc()
 	}
 
 	auth.WriteJSON(w, http.StatusOK, resp)

@@ -145,6 +145,13 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 	sourceResolver := alert.NewCachedSourceResolver(ctx, store.Config.RO, alert.DefaultSourceCacheCap)
 	logEvaluator := alert.NewLogEvaluator(ruleCache, sourceResolver, stateMachine, nil)
 
+	restoredStates := stateMachine.AllStates()
+	metricEvaluator.SeedFromState(restoredStates)
+	containerEvaluator.SeedFromState(restoredStates)
+	logEvaluator.SeedFromState(restoredStates)
+
+	go runInternalMetricsTicker(ctx, ingestor, logEvaluator)
+
 	ruleCache.AddOnSwap(func(oldSet, newSet *alert.RuleSet) {
 		for _, id := range alert.RuleIDsToPurge(oldSet, newSet) {
 			metricEvaluator.PurgeRule(id)
@@ -157,7 +164,10 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 	go containerEvaluator.Run(ctx)
 	go logEvaluator.Run(ctx)
 
-	heartbeatWorker, err := alert.NewHeartbeatWorker(cfg.Heartbeat, alert.WithHeartbeatVersion(Version))
+	heartbeatWorker, err := alert.NewHeartbeatWorker(cfg.Heartbeat,
+		alert.WithHeartbeatVersion(Version),
+		alert.WithHealthCheck(heartbeatHealthCheck(cfg, store, ingestor, metricEvaluator, time.Now())),
+	)
 	if err != nil {
 		log.Printf("Warning: failed to initialize heartbeat worker: %v", err)
 	} else {
@@ -546,9 +556,92 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		ReportBuilder:   p.cleanup.reportBuilder,
 		Deliverer:       p.cleanup.deliverer,
 		Maintainer:      p.cleanup.maintainer,
-		ConfigPath:      p.configPath,
-		Version:         Version,
+		LogDroppedFunc: func() uint64 {
+			if p.alerts == nil || p.alerts.logEvaluator == nil {
+				return 0
+			}
+			return p.alerts.logEvaluator.DroppedCount()
+		},
+		ConfigPath: p.configPath,
+		Version:    Version,
 	})
+}
+
+// runInternalMetricsTicker exports internal evaluator counters into metrics.Ingestor every 10s.
+func runInternalMetricsTicker(ctx context.Context, ingestor *metrics.Ingestor, logEval *alert.LogEvaluator) {
+	if ingestor == nil {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if logEval == nil {
+				continue
+			}
+			ingestor.Push(model.MetricSample{
+				Entity: "host",
+				Metric: "log_evaluator_dropped_total",
+				TS:     time.Now().UTC().Unix(),
+				Value:  float64(logEval.DroppedCount()),
+			})
+		}
+	}
+}
+
+// heartbeatHealthCheck verifies database liveness, recent host metric ingestion,
+// and MetricEvaluator loop progress before allowing heartbeat pings.
+func heartbeatHealthCheck(cfg *config.Config, store *db.Store, ingestor *metrics.Ingestor, metricEval *alert.MetricEvaluator, startedAt time.Time) func() bool {
+	return func() bool {
+		if store == nil {
+			return false
+		}
+		checkCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		for _, h := range []*db.Handle{store.Config, store.Metrics} {
+			if h == nil {
+				continue
+			}
+			if h.QueryRO() == nil {
+				return false
+			}
+			var one int
+			if err := h.QueryRO().QueryRowContext(checkCtx, "SELECT 1").Scan(&one); err != nil {
+				return false
+			}
+			if h.Writer != nil {
+				capacity := db.ConfigWriterQueueSize
+				if h.Name == "metrics" {
+					capacity = db.MetricsWriterQueueSize
+				}
+				if h.Writer.Stats().Queued >= capacity {
+					return false
+				}
+			}
+		}
+
+		now := time.Now().UTC()
+		hostEnabled := cfg == nil || cfg.Host.Enabled == nil || *cfg.Host.Enabled
+		if hostEnabled && ingestor != nil && ingestor.Cache() != nil {
+			if pt, ok := ingestor.Cache().GetLatest("host", "cpu_pct"); !ok || pt.TS <= 0 || now.Unix()-pt.TS > 120 {
+				if now.Sub(startedAt) > 120*time.Second {
+					return false
+				}
+			}
+		}
+
+		if metricEval != nil && now.Sub(startedAt) > 60*time.Second {
+			last := metricEval.LastEvalAt()
+			if last <= 0 || now.Unix()-last > 60 {
+				return false
+			}
+		}
+		return true
+	}
 }
 
 func parseDurationOrDefault(val string, defaultVal time.Duration) time.Duration {

@@ -170,11 +170,8 @@ func ruleChanged(oldRule, newRule *CompiledRule) bool {
 	if oldRule == nil || newRule == nil {
 		return oldRule != newRule
 	}
-	return !newRule.UpdatedAt.Equal(oldRule.UpdatedAt) ||
-		newRule.Kind != oldRule.Kind ||
+	return newRule.Kind != oldRule.Kind ||
 		newRule.ForSec != oldRule.ForSec ||
-		newRule.CooldownSec != oldRule.CooldownSec ||
-		newRule.Severity != oldRule.Severity ||
 		newRule.Target != oldRule.Target ||
 		newRule.ConditionJSON != oldRule.ConditionJSON
 }

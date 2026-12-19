@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -15,7 +16,10 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
 
-const stateWriteTimeout = 5 * time.Second
+const (
+	stateWriteTimeout      = 5 * time.Second
+	maxRecentNotifyEntries = MaxRulesCount * 32
+)
 
 func withWriteTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
@@ -57,21 +61,32 @@ type RuleTargetState struct {
 	LastDetails   map[string]string `json:"last_details"`
 }
 
+// ActiveStateProvider exposes currently tracked non-OK alert states for evaluator reconciliation.
+type ActiveStateProvider interface {
+	AllStates() []RuleTargetState
+}
+
 // NotificationDispatcher defines the interface for dispatching notifications.
 type NotificationDispatcher interface {
 	Dispatch(channels []string, n Notification)
 }
 
+type activeStateChecker interface {
+	HasActiveState(ruleID int64, target string) bool
+}
+
 // StateMachine manages the lifecycle transitions, cooldown suppressions,
 // and database persistence for alert observations.
 type StateMachine struct {
-	ruleCache  *RuleCache
-	ruleStore  *RuleStore
-	dbHandle   *db.Handle
-	dispatcher NotificationDispatcher
-	clock      model.Clock
-	mu         sync.RWMutex
-	states     map[StateKey]*RuleTargetState
+	ruleCache      *RuleCache
+	ruleStore      *RuleStore
+	dbHandle       *db.Handle
+	dispatcher     NotificationDispatcher
+	clock          model.Clock
+	mu             sync.RWMutex
+	states         map[StateKey]*RuleTargetState
+	recentNotify   map[StateKey]int64
+	fireSuppressed map[StateKey]bool
 }
 
 // NewStateMachine creates a new Alert State Machine.
@@ -80,12 +95,14 @@ func NewStateMachine(cache *RuleCache, store *RuleStore, dbHandle *db.Handle, di
 		clock = model.SystemClock{}
 	}
 	sm := &StateMachine{
-		ruleCache:  cache,
-		ruleStore:  store,
-		dbHandle:   dbHandle,
-		dispatcher: disp,
-		clock:      clock,
-		states:     make(map[StateKey]*RuleTargetState),
+		ruleCache:      cache,
+		ruleStore:      store,
+		dbHandle:       dbHandle,
+		dispatcher:     disp,
+		clock:          clock,
+		states:         make(map[StateKey]*RuleTargetState),
+		recentNotify:   make(map[StateKey]int64),
+		fireSuppressed: make(map[StateKey]bool),
 	}
 
 	// Wire OnSwap callback into ruleCache if provided
@@ -268,6 +285,19 @@ func (sm *StateMachine) transitionToFiring(ctx context.Context, obs EvalObservat
 	}
 
 	sm.commitState(key, next)
+
+	suppressed := false
+	if obs.Rule.CooldownSec > 0 {
+		if prevTS, ok := sm.recentNotify[key]; ok && (nowSec-prevTS) < int64(obs.Rule.CooldownSec) {
+			suppressed = true
+		}
+	}
+	if suppressed {
+		sm.fireSuppressed[key] = true
+		return
+	}
+	delete(sm.fireSuppressed, key)
+	sm.recordRecentNotify(key, nowSec)
 	sm.dispatchNotification(obs, next, "firing")
 }
 
@@ -301,7 +331,10 @@ func (sm *StateMachine) handleRecovery(ctx context.Context, obs EvalObservation,
 		}
 
 		delete(sm.states, key)
-		if obs.Rule.NotifyRecovery {
+		suppressed := sm.fireSuppressed[key]
+		delete(sm.fireSuppressed, key)
+		if obs.Rule.NotifyRecovery && !suppressed {
+			sm.recordRecentNotify(key, nowSec)
 			sm.dispatchNotification(obs, &st, "resolved")
 		}
 
@@ -462,6 +495,8 @@ func (sm *StateMachine) Restore(ctx context.Context) error {
 type swapPurgeItem struct {
 	key           StateKey
 	activeEventID int64
+	channels      []string
+	notification  *Notification
 }
 
 // OnRulesSwapped cleans up any stale state when rules are updated, disabled, or deleted.
@@ -470,8 +505,9 @@ func (sm *StateMachine) OnRulesSwapped(oldSet, newSet *RuleSet) {
 		return
 	}
 
+	nowSec := sm.clock.Now().UTC().Unix()
+
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	var toPurge []swapPurgeItem
 	for key, st := range sm.states {
@@ -491,23 +527,39 @@ func (sm *StateMachine) OnRulesSwapped(oldSet, newSet *RuleSet) {
 			if st.State == StateFiring && st.ActiveEventID > 0 && sm.ruleStore != nil {
 				eventID = st.ActiveEventID
 			}
-			toPurge = append(toPurge, swapPurgeItem{
+			item := swapPurgeItem{
 				key:           key,
 				activeEventID: eventID,
-			})
+			}
+			if st.State == StateFiring && oldSet != nil {
+				if oldRule := oldSet.ByID[key.RuleID]; oldRule != nil && oldRule.NotifyRecovery {
+					item.channels = oldRule.Channels
+					item.notification = &Notification{
+						EventID:  eventID,
+						Rule:     oldRule.Name,
+						Target:   key.Target,
+						Severity: oldRule.Severity,
+						State:    "resolved",
+						Summary:  fmt.Sprintf("alert %q resolved (rule updated or disabled)", oldRule.Name),
+						At:       time.Unix(nowSec, 0).UTC(),
+					}
+				}
+			}
+			toPurge = append(toPurge, item)
 		}
 	}
 
 	if len(toPurge) == 0 {
+		sm.mu.Unlock()
 		return
 	}
 
+	var dbErr error
 	if sm.dbHandle != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), stateWriteTimeout)
 		defer cancel()
 
-		nowSec := sm.clock.Now().UTC().Unix()
-		err := sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		dbErr = sm.dbHandle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			for _, item := range toPurge {
 				if err := deleteAlertRuleStateTx(ctx, tx, item.key); err != nil {
 					return err
@@ -520,15 +572,52 @@ func (sm *StateMachine) OnRulesSwapped(oldSet, newSet *RuleSet) {
 			}
 			return nil
 		})
-		if err != nil {
-			log.Printf("[alert] failed to purge swapped rule states: %v", err)
-			return
+	}
+	if dbErr == nil {
+		for _, item := range toPurge {
+			delete(sm.states, item.key)
+			delete(sm.recentNotify, item.key)
+			delete(sm.fireSuppressed, item.key)
 		}
 	}
+	sm.mu.Unlock()
 
-	for _, item := range toPurge {
-		delete(sm.states, item.key)
+	if dbErr != nil {
+		log.Printf("[alert] failed to purge swapped rule states: %v", dbErr)
+		return
 	}
+
+	if sm.dispatcher != nil {
+		for _, item := range toPurge {
+			if item.notification != nil && len(item.channels) > 0 {
+				sm.dispatcher.Dispatch(item.channels, *item.notification)
+			}
+		}
+	}
+}
+
+// recordRecentNotify stores the last notification timestamp for key, keeping the map bounded.
+func (sm *StateMachine) recordRecentNotify(key StateKey, ts int64) {
+	if len(sm.recentNotify) >= maxRecentNotifyEntries {
+		cutoff := ts - int64(MaxCooldownSec)
+		for k, v := range sm.recentNotify {
+			if v < cutoff {
+				delete(sm.recentNotify, k)
+			}
+		}
+		if len(sm.recentNotify) >= maxRecentNotifyEntries {
+			var oldestKey StateKey
+			oldestTS := int64(math.MaxInt64)
+			for k, v := range sm.recentNotify {
+				if v < oldestTS {
+					oldestTS = v
+					oldestKey = k
+				}
+			}
+			delete(sm.recentNotify, oldestKey)
+		}
+	}
+	sm.recentNotify[key] = ts
 }
 
 // ActiveAlerts returns all currently firing alert states ordered newest LastFired first.
@@ -562,6 +651,14 @@ func (sm *StateMachine) AllStates() []RuleTargetState {
 		}
 	}
 	return nonOK
+}
+
+// HasActiveState returns true if (ruleID, target) currently has a pending or firing state.
+func (sm *StateMachine) HasActiveState(ruleID int64, target string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	st, ok := sm.states[StateKey{RuleID: ruleID, Target: target}]
+	return ok && st.State != StateOK
 }
 
 func severityRank(s string) int {

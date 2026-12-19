@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/alert"
+	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/docker"
+	"github.com/dale-tomson/Tarsier/internal/metrics"
+	"github.com/dale-tomson/Tarsier/internal/model"
 )
 
 func TestParseDurationOrDefault(t *testing.T) {
@@ -129,6 +132,79 @@ func TestParseContainersExitedRetention(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatHealthCheck(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = store.Close()
+		}
+	}()
+
+	ing, err := metrics.NewIngestor(store.Metrics, metrics.IngestOptions{})
+	if err != nil {
+		t.Fatalf("NewIngestor: %v", err)
+	}
+	hostEnabled := true
+	cfg := &config.Config{Host: config.HostConfig{Enabled: &hostEnabled}}
+	ing.Cache().Record(model.MetricSample{
+		Entity: "host",
+		Metric: "cpu_pct",
+		Value:  10.0,
+		TS:     time.Now().UTC().Unix(),
+	})
+
+	eval := alert.NewMetricEvaluator(nil, nil, nil, nil)
+	eval.EvalOnce(ctx)
+	startedAt := time.Now().UTC().Add(-5 * time.Minute)
+	check := heartbeatHealthCheck(cfg, store, ing, eval, startedAt)
+	if !check() {
+		t.Fatal("expected healthy check to pass")
+	}
+
+	// Stale evaluator run beyond 60s grace fails.
+	staleClock := fixedClock{now: time.Now().UTC().Add(-90 * time.Second)}
+	staleEval := alert.NewMetricEvaluator(nil, nil, nil, staleClock)
+	staleEval.EvalOnce(ctx)
+	if heartbeatHealthCheck(cfg, store, ing, staleEval, startedAt)() {
+		t.Fatal("expected stale metric evaluator to fail health check")
+	}
+
+	// Stale host metrics beyond 120s grace fail.
+	staleIng, err := metrics.NewIngestor(store.Metrics, metrics.IngestOptions{})
+	if err != nil {
+		t.Fatalf("NewIngestor stale: %v", err)
+	}
+	staleIng.Cache().Record(model.MetricSample{
+		Entity: "host",
+		Metric: "cpu_pct",
+		Value:  10.0,
+		TS:     time.Now().UTC().Add(-200 * time.Second).Unix(),
+	})
+	if heartbeatHealthCheck(cfg, store, staleIng, eval, startedAt)() {
+		t.Fatal("expected stale host metrics to fail health check")
+	}
+
+	// Closed DB fails.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	closed = true
+	if heartbeatHealthCheck(cfg, store, ing, eval, startedAt)() {
+		t.Fatal("expected closed DB to fail health check")
+	}
+}
+
+type fixedClock struct {
+	now time.Time
+}
+
+func (c fixedClock) Now() time.Time { return c.now }
 
 func TestReconcileDockerContainers_MarksAbsentDestroyed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -408,3 +408,89 @@ func TestLogEvaluator_SustainedDurationTransition(t *testing.T) {
 		t.Fatalf("expected StateOK (0 active states) after window expiry, got %+v", sm.AllStates())
 	}
 }
+
+func TestRestoredLogAlertResolvesAfterOneWindow(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	_, err = ruleStore.CreateRule(ctx, AlertRule{
+		Name:           "restored log alert",
+		Kind:           "log",
+		Enabled:        true,
+		Severity:       "warning",
+		Target:         "api-service",
+		ConditionJSON:  `{"pattern":"connection refused","is_regex":false,"ignore_case":true,"min_level":4,"threshold":3,"window_sec":60}`,
+		ForSec:         0,
+		CooldownSec:    300,
+		Channels:       []string{"discord"},
+		NotifyRecovery: true,
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	evaluator := NewLogEvaluator(cache, nil, sm, clock)
+
+	for i := 0; i < 3; i++ {
+		evaluator.ProcessEntry(ctx, model.LogEntry{
+			SourceID:  "api-service",
+			Level:     model.LevelError,
+			Message:   []byte("ERROR: connection refused"),
+			Timestamp: t0,
+		})
+	}
+	if len(sm.ActiveAlerts()) != 1 {
+		t.Fatalf("expected firing log alert before restart, got %+v", sm.ActiveAlerts())
+	}
+
+	freshDisp := &mockDispatcher{}
+	freshSM := NewStateMachine(cache, ruleStore, dbStore.Config, freshDisp, clock)
+	if err := freshSM.Restore(ctx); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	freshEval := NewLogEvaluator(cache, nil, freshSM, clock)
+	freshEval.SeedFromState(freshSM.AllStates())
+
+	clock.Advance(30 * time.Second)
+	freshEval.SweepWindows(ctx)
+	if len(freshSM.ActiveAlerts()) != 1 {
+		t.Fatalf("expected restored log alert still firing before one window elapses, got %+v", freshSM.ActiveAlerts())
+	}
+
+	clock.Advance(30 * time.Second)
+	freshEval.SweepWindows(ctx)
+	if len(freshSM.ActiveAlerts()) != 0 {
+		t.Fatalf("expected restored log alert resolved after one window, got %+v", freshSM.ActiveAlerts())
+	}
+	notifs := freshDisp.Notifications()
+	if len(notifs) != 1 || notifs[0].State != "resolved" {
+		t.Fatalf("expected resolved notification, got %+v", notifs)
+	}
+}
+
+func TestLogEvaluatorDroppedCountIncrementsOnSaturation(t *testing.T) {
+	evaluator := NewLogEvaluator(nil, nil, nil, newFakeClock(time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)))
+
+	for i := 0; i < 2048; i++ {
+		evaluator.Enqueue(model.LogEntry{SourceID: "test", Message: []byte("line")})
+	}
+	for i := 0; i < 10; i++ {
+		evaluator.Enqueue(model.LogEntry{SourceID: "test", Message: []byte("overflow")})
+	}
+	if got := evaluator.DroppedCount(); got != 10 {
+		t.Fatalf("expected DroppedCount() == 10 on saturation, got %d", got)
+	}
+}

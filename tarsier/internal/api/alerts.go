@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -34,6 +35,29 @@ type RuleWithState struct {
 	LastFired     *string `json:"last_fired,omitempty"` // RFC 3339 timestamp
 }
 
+func (s *Server) channelWarningsForChannels(channels []string) []string {
+	if s.dispatcher == nil {
+		return nil
+	}
+	var warnings []string
+	for _, ch := range channels {
+		if !s.dispatcher.HasChannel(ch) {
+			warnings = append(warnings, fmt.Sprintf("channel %q is not configured; notifications to it will not be delivered", ch))
+		}
+	}
+	return warnings
+}
+
+// handleGetAlertChannels returns the currently enabled notification channels.
+func (s *Server) handleGetAlertChannels(w http.ResponseWriter, r *http.Request) {
+	configured := []string{}
+	if s.dispatcher != nil {
+		if channels := s.dispatcher.ConfiguredChannels(); channels != nil {
+			configured = channels
+		}
+	}
+	auth.WriteJSON(w, http.StatusOK, map[string]any{"configured": configured})
+}
 
 // handleActiveAlerts returns all currently firing alerts.
 func (s *Server) handleActiveAlerts(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +130,7 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		rws.ChannelWarnings = s.channelWarningsForChannels(rule.Channels)
 		result = append(result, rws)
 	}
 
@@ -137,6 +162,7 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 
 	s.reloadRuleCache()
 
+	created.ChannelWarnings = s.channelWarningsForChannels(created.Channels)
 	auth.WriteJSON(w, http.StatusCreated, created)
 }
 
@@ -200,6 +226,7 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 
 	s.reloadRuleCache()
 
+	updated.ChannelWarnings = s.channelWarningsForChannels(updated.Channels)
 	auth.WriteJSON(w, http.StatusOK, updated)
 }
 

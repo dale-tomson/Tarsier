@@ -28,9 +28,17 @@ type StarterTemplate struct {
 }
 
 func (s *Server) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
-	defaultChannels := []string{"discord"}
-	if s.cfg.Notifiers.Email.Enabled && len(s.cfg.Notifiers.Email.To) > 0 {
-		defaultChannels = append(defaultChannels, "email")
+	defaultChannels := []string{}
+	if s.cfg != nil {
+		if s.cfg.Notifiers.Discord.Enabled && strings.TrimSpace(s.cfg.Notifiers.Discord.WebhookURL) != "" {
+			defaultChannels = append(defaultChannels, "discord")
+		}
+		if s.cfg.Notifiers.Email.Enabled && strings.TrimSpace(s.cfg.Notifiers.Email.SMTPHost) != "" && len(s.cfg.Notifiers.Email.To) > 0 {
+			defaultChannels = append(defaultChannels, "email")
+		}
+	}
+	if len(defaultChannels) == 0 {
+		defaultChannels = []string{"discord"}
 	}
 
 	templates := []StarterTemplate{
@@ -80,6 +88,23 @@ func (s *Server) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
 				Target:         "host",
 				ConditionJSON:  `{"metric":"mem_used_pct","operator":">","threshold":90.0}`,
 				ForSec:         300,
+				CooldownSec:    300,
+				Channels:       defaultChannels,
+				NotifyRecovery: true,
+			},
+		},
+		{
+			ID:          "host-no-data",
+			Name:        "Host No Data",
+			Description: "Alerts when host metrics stop arriving for more than 2 minutes",
+			Rule: alert.AlertRule{
+				Name:           "Host No Data",
+				Kind:           "metric",
+				Enabled:        true,
+				Severity:       "critical",
+				Target:         "host",
+				ConditionJSON:  `{"metric":"cpu_pct","operator":">","threshold":100.0,"no_data_sec":120}`,
+				ForSec:         0,
 				CooldownSec:    300,
 				Channels:       defaultChannels,
 				NotifyRecovery: true,
