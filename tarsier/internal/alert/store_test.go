@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -167,4 +168,155 @@ func TestRuleStore_ListAlertEventsPagination(t *testing.T) {
 			}
 		}
 	})
+}
+
+func makeValidMetricRule(name string) AlertRule {
+	return AlertRule{
+		Name:          name,
+		Kind:          "metric",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "host",
+		ConditionJSON: `{"metric":"host_cpu_pct","operator":">","threshold":85}`,
+		ForSec:        0,
+		CooldownSec:   300,
+		Channels:      []string{"email"},
+	}
+}
+
+func TestRuleStore_ImportRules_AtomicRollback(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(context.Background(), tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer dbStore.Close()
+
+	store := NewRuleStore(dbStore.Config)
+	ctx := context.Background()
+	if _, err := store.CreateRule(ctx, makeValidMetricRule("existing")); err != nil {
+		t.Fatalf("seed rule failed: %v", err)
+	}
+
+	bad := makeValidMetricRule("bad")
+	bad.Name = ""
+	_, err = store.ImportRules(ctx, []AlertRule{
+		makeValidMetricRule("new-1"),
+		bad,
+		makeValidMetricRule("new-2"),
+	}, "upsert")
+	if !errors.Is(err, ErrRuleValidation) {
+		t.Fatalf("expected ErrRuleValidation, got %v", err)
+	}
+
+	rules, err := store.ListRules(ctx)
+	if err != nil {
+		t.Fatalf("ListRules failed: %v", err)
+	}
+	if len(rules) != 1 || rules[0].Name != "existing" {
+		t.Fatalf("expected only original rule after rollback, got %+v", rules)
+	}
+}
+
+func TestRuleStore_ImportRules_CapRollback(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(context.Background(), tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer dbStore.Close()
+
+	store := NewRuleStore(dbStore.Config)
+	ctx := context.Background()
+	for i := 0; i < MaxRulesCount-1; i++ {
+		if _, err := store.CreateRule(ctx, makeValidMetricRule(fmt.Sprintf("seed-%d", i))); err != nil {
+			t.Fatalf("seed rule %d failed: %v", i, err)
+		}
+	}
+
+	_, err = store.ImportRules(ctx, []AlertRule{
+		makeValidMetricRule("cap-1"),
+		makeValidMetricRule("cap-2"),
+	}, "upsert")
+	if !errors.Is(err, ErrRuleCapExceeded) {
+		t.Fatalf("expected ErrRuleCapExceeded, got %v", err)
+	}
+
+	rules, err := store.ListRules(ctx)
+	if err != nil {
+		t.Fatalf("ListRules failed: %v", err)
+	}
+	if len(rules) != MaxRulesCount-1 {
+		t.Fatalf("expected %d rules after rollback, got %d", MaxRulesCount-1, len(rules))
+	}
+}
+
+func TestRuleStore_ImportRules_SkipAndUpsertModes(t *testing.T) {
+	for _, mode := range []string{"skip", "upsert"} {
+		t.Run(mode, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dbStore, err := db.Open(context.Background(), tmpDir)
+			if err != nil {
+				t.Fatalf("db.Open failed: %v", err)
+			}
+			defer dbStore.Close()
+
+			store := NewRuleStore(dbStore.Config)
+			ctx := context.Background()
+			if _, err := store.CreateRule(ctx, makeValidMetricRule("existing")); err != nil {
+				t.Fatalf("seed rule failed: %v", err)
+			}
+			updated := makeValidMetricRule("existing")
+			updated.Severity = "critical"
+
+			res, err := store.ImportRules(ctx, []AlertRule{updated, makeValidMetricRule("added")}, mode)
+			if err != nil {
+				t.Fatalf("ImportRules failed: %v", err)
+			}
+			if mode == "skip" {
+				if res.Imported != 1 || res.Skipped != 1 {
+					t.Fatalf("skip result = %+v, want imported=1 skipped=1", res)
+				}
+			} else if res.Imported != 2 || res.Skipped != 0 {
+				t.Fatalf("upsert result = %+v, want imported=2 skipped=0", res)
+			}
+
+			rules, err := store.ListRules(ctx)
+			if err != nil {
+				t.Fatalf("ListRules failed: %v", err)
+			}
+			if len(rules) != 2 {
+				t.Fatalf("expected 2 rules, got %d", len(rules))
+			}
+			for _, r := range rules {
+				if r.Name == "existing" {
+					wantSev := "warning"
+					if mode == "upsert" {
+						wantSev = "critical"
+					}
+					if r.Severity != wantSev {
+						t.Errorf("existing severity = %q, want %q", r.Severity, wantSev)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRuleStore_ImportRules_DuplicateNamesInBundle(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(context.Background(), tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer dbStore.Close()
+	store := NewRuleStore(dbStore.Config)
+
+	_, err = store.ImportRules(context.Background(), []AlertRule{
+		makeValidMetricRule("dup"),
+		makeValidMetricRule("dup"),
+	}, "upsert")
+	if !errors.Is(err, ErrRuleValidation) {
+		t.Fatalf("expected ErrRuleValidation, got %v", err)
+	}
 }

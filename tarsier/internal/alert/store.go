@@ -19,6 +19,15 @@ var ErrRuleNotFound = errors.New("alert rule not found")
 // ErrRuleCapExceeded is returned when attempting to exceed the hard limit of 250 alert rules.
 var ErrRuleCapExceeded = errors.New("cannot create rule: maximum limit of 250 rules reached")
 
+// ErrRuleValidation marks an import validation failure.
+var ErrRuleValidation = errors.New("rule validation failed")
+
+// ImportResult reports how many rules an import created or updated and skipped.
+type ImportResult struct {
+	Imported int `json:"imported"`
+	Skipped  int `json:"skipped"`
+}
+
 // AlertEvent represents a recorded historical alert incident in config.db.
 type AlertEvent struct {
 	ID           int64     `json:"id"`
@@ -304,6 +313,124 @@ func (s *RuleStore) UpdateRule(ctx context.Context, r AlertRule) (AlertRule, err
 	}
 
 	return updated, nil
+}
+
+// ImportRules validates all rules and applies them in a single transaction.
+func (s *RuleStore) ImportRules(ctx context.Context, rules []AlertRule, mode string) (ImportResult, error) {
+	if mode != "upsert" && mode != "skip" {
+		return ImportResult{}, fmt.Errorf("%w: unsupported mode %q", ErrRuleValidation, mode)
+	}
+
+	type preparedRule struct {
+		rule         AlertRule
+		channelsJSON string
+	}
+	prepared := make([]preparedRule, 0, len(rules))
+	seen := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		compiled, err := CompileRule(r)
+		if err != nil {
+			return ImportResult{}, fmt.Errorf("%w for rule %q: %v", ErrRuleValidation, r.Name, err)
+		}
+		if err := ValidateRuleWrite(r); err != nil {
+			return ImportResult{}, fmt.Errorf("%w for rule %q: %v", ErrRuleValidation, r.Name, err)
+		}
+		if seen[compiled.Name] {
+			return ImportResult{}, fmt.Errorf("%w: duplicate rule name %q", ErrRuleValidation, compiled.Name)
+		}
+		seen[compiled.Name] = true
+		channelsBytes, err := json.Marshal(compiled.Channels)
+		if err != nil {
+			return ImportResult{}, fmt.Errorf("marshal channels: %w", err)
+		}
+		prepared = append(prepared, preparedRule{rule: compiled.AlertRule, channelsJSON: string(channelsBytes)})
+	}
+
+	var result ImportResult
+	err := s.handle.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		result = ImportResult{}
+
+		existing := make(map[string]int64)
+		rows, err := tx.QueryContext(ctx, "SELECT id, name FROM alert_rule")
+		if err != nil {
+			return fmt.Errorf("query existing rules: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			var name string
+			if err := rows.Scan(&id, &name); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan existing rule: %w", err)
+			}
+			existing[name] = id
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close existing rules: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate existing rules: %w", err)
+		}
+
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM alert_rule").Scan(&count); err != nil {
+			return fmt.Errorf("count rules: %w", err)
+		}
+
+		nowSec := time.Now().UTC().Unix()
+		for _, p := range prepared {
+			r := p.rule
+			enabledInt := 0
+			if r.Enabled {
+				enabledInt = 1
+			}
+			notifyInt := 0
+			if r.NotifyRecovery {
+				notifyInt = 1
+			}
+
+			if id, found := existing[r.Name]; found {
+				if mode == "skip" {
+					result.Skipped++
+					continue
+				}
+				_, err := tx.ExecContext(ctx, `
+					UPDATE alert_rule SET
+						kind = ?, enabled = ?, severity = ?, target = ?, condition_json = ?,
+						for_sec = ?, cooldown_sec = ?, channels_json = ?, notify_recovery = ?, updated_at = ?
+					WHERE id = ?`,
+					r.Kind, enabledInt, r.Severity, r.Target, r.ConditionJSON,
+					r.ForSec, r.CooldownSec, p.channelsJSON, notifyInt, nowSec, id,
+				)
+				if err != nil {
+					return fmt.Errorf("update alert rule: %w", err)
+				}
+				result.Imported++
+				continue
+			}
+
+			if count >= MaxRulesCount {
+				return ErrRuleCapExceeded
+			}
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO alert_rule (
+					name, kind, enabled, severity, target, condition_json, for_sec, cooldown_sec,
+					channels_json, notify_recovery, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				r.Name, r.Kind, enabledInt, r.Severity, r.Target, r.ConditionJSON,
+				r.ForSec, r.CooldownSec, p.channelsJSON, notifyInt, nowSec, nowSec,
+			)
+			if err != nil {
+				return fmt.Errorf("insert alert rule: %w", err)
+			}
+			count++
+			result.Imported++
+		}
+		return nil
+	})
+	if err != nil {
+		return ImportResult{}, err
+	}
+	return result, nil
 }
 
 // SetRuleEnabled toggles the enabled state of an alert rule.

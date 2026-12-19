@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -284,6 +285,11 @@ func (s *Server) setupRoutes() {
 	})
 
 	s.router = r
+}
+
+func writeInternalError(w http.ResponseWriter, r *http.Request, code, publicMsg string, err error) {
+	log.Printf("[api] %s %s (%s): %v", r.Method, r.URL.Path, code, err)
+	auth.WriteJSONError(w, http.StatusInternalServerError, code, publicMsg)
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
