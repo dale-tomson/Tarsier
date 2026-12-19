@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -195,6 +196,7 @@ func (s *Server) setupRoutes() {
 
 	// Global Middlewares
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
 	r.Use(middleware.CleanPath)
 	r.Use(middleware.Compress(5))
 	r.Use(maxBytesMiddleware(1 << 20)) // 1 MB request body limit
@@ -211,6 +213,7 @@ func (s *Server) setupRoutes() {
 			// Authenticated routes
 			api.Group(func(authGroup chi.Router) {
 				authGroup.Use(s.authHandlers.RequireAuth)
+				authGroup.Use(csrfMiddleware(s.cfg.Server.BaseURL))
 
 				authGroup.Post("/auth/logout", s.authHandlers.LogoutHandler)
 				authGroup.Get("/auth/me", s.authHandlers.MeHandler)
@@ -283,10 +286,78 @@ func (s *Server) setupRoutes() {
 	s.router = r
 }
 
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		// petite-vue compiles expressions with new Function and templates use inline styles.
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func csrfMiddleware(baseURL string) func(http.Handler) http.Handler {
+	baseHost := ""
+	if u, err := url.Parse(baseURL); err == nil {
+		baseHost = u.Host
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			default:
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" &&
+				!strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
+				auth.WriteJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !originHostAllowed(origin, r.Host, baseHost) {
+					auth.WriteJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-origin request rejected")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func originHostAllowed(origin, requestHost, baseHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	defaultPort := "80"
+	if u.Scheme == "https" {
+		defaultPort = "443"
+	}
+	normalizePort := func(port string) string {
+		if port == "" {
+			return defaultPort
+		}
+		return port
+	}
+	originPort := normalizePort(u.Port())
+	matches := func(candidate string) bool {
+		host, port, err := net.SplitHostPort(candidate)
+		if err != nil {
+			host, port = candidate, ""
+		}
+		return strings.EqualFold(host, u.Hostname()) && normalizePort(port) == originPort
+	}
+	return matches(requestHost) || (baseHost != "" && matches(baseHost))
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	auth.WriteJSON(w, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"version": s.version,
+		"status": "ok",
 	})
 }
 
