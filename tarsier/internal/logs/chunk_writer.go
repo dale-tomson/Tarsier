@@ -368,6 +368,33 @@ func (m *ChunkWriterManager) getOrCreateFileLocked(filePath string) (*os.File, e
 	return f, nil
 }
 
+// ReleaseFile drops any pending buffered records for date and closes the cached chunk file handle
+// so cleanup can unlink it without leaving an orphaned open inode.
+func (m *ChunkWriterManager) ReleaseFile(sourceID int64, date string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if buf, ok := m.buffers[sourceID]; ok && buf.date == date {
+		rawSlice := buf.rawBuf[:0]
+		m.rawPool.Put(&rawSlice)
+		delete(m.buffers, sourceID)
+	}
+
+	filePath := filepath.Join(m.cfg.BaseDir, strconv.FormatInt(sourceID, 10), date+".chunk")
+	entry, exists := m.openFiles[filePath]
+	if !exists {
+		return nil
+	}
+	delete(m.openFiles, filePath)
+
+	syncErr := entry.file.Sync()
+	closeErr := entry.file.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 // Flush flushes all active buffers across all sources to disk immediately.
 func (m *ChunkWriterManager) Flush() error {
 	m.mu.Lock()
