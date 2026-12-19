@@ -3,6 +3,7 @@ package alert
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,19 @@ type SourceResolverFunc func(sourceID string) string
 
 func (f SourceResolverFunc) ResolveSource(sourceID string) string {
 	return f(sourceID)
+}
+
+var (
+	redactBearerRe   = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._\-+/=]+`)
+	redactKeyValueRe = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|apikey|authorization)\s*[:=]\s*\S+`)
+	redactURLCredsRe = regexp.MustCompile(`(https?://)[^:@\s]+:[^@\s]+@`)
+)
+
+func redactLogSample(s string) string {
+	s = redactBearerRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = redactKeyValueRe.ReplaceAllString(s, "$1=[REDACTED]")
+	s = redactURLCredsRe.ReplaceAllString(s, "$1[REDACTED]@")
+	return s
 }
 
 type logWindowKey struct {
@@ -206,6 +220,7 @@ func (e *LogEvaluator) ProcessEntry(ctx context.Context, entry model.LogEntry) {
 		if len(sample) > 512 {
 			sample = sample[:512]
 		}
+		sample = redactLogSample(sample)
 		if len(st.sampleLines) < 2 {
 			st.sampleLines = append(st.sampleLines, sample)
 		} else {

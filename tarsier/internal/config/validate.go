@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -110,6 +111,15 @@ func Validate(c *Config) error {
 	if c.Server.BaseURL != "" {
 		if u, err := url.Parse(c.Server.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
 			errs = append(errs, fmt.Sprintf("server.base_url must be a valid absolute URL: %q", c.Server.BaseURL))
+		}
+	}
+	for _, proxy := range c.Server.TrustedProxies {
+		if strings.Contains(proxy, "/") {
+			if _, _, err := net.ParseCIDR(proxy); err != nil {
+				errs = append(errs, fmt.Sprintf("server.trusted_proxies invalid CIDR %q", proxy))
+			}
+		} else if net.ParseIP(proxy) == nil {
+			errs = append(errs, fmt.Sprintf("server.trusted_proxies invalid IP %q", proxy))
 		}
 	}
 

@@ -6,15 +6,35 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/config"
 )
+
+func warnInsecureListen(listenAddr, baseURL string) string {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		host = listenAddr
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseURL)), "https://") {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: listening on %s without an https:// server.base_url; place Tarsier behind a TLS reverse proxy before exposing remotely", listenAddr)
+}
 
 // Build metadata injected via -ldflags during compilation.
 var (
@@ -94,7 +114,7 @@ func main() {
 	collectors := bootstrapCollectors(ctx, cfg, store, ingestor, alerting.containerEvaluator, logsSubsystem.ingestor)
 	defer collectors.stop()
 
-	cleanupSubsystem, stopCleanup, err := bootstrapCleanup(ctx, cfg, store)
+	cleanupSubsystem, stopCleanup, err := bootstrapCleanup(ctx, cfg, store, sessions.PruneExpiredSessions)
 	if err != nil {
 		log.Fatalf("Fatal: %v", err)
 	}
@@ -121,6 +141,9 @@ func main() {
 
 	go func() {
 		log.Printf("HTTP server listening on %s (timezone: %s)", sanitized.Server.Listen, sanitized.Server.Timezone)
+		if warning := warnInsecureListen(cfg.Server.Listen, cfg.Server.BaseURL); warning != "" {
+			log.Print(warning)
+		}
 		if err := server.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Fatal: HTTP server failed: %v", err)
 		}

@@ -186,7 +186,7 @@ func (s *Server) handleGetRule(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "rule not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+		writeInternalError(w, r, "query_failed", "failed to get alert rule", err)
 		return
 	}
 
@@ -249,7 +249,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "rule not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		writeInternalError(w, r, "delete_failed", "failed to delete alert rule", err)
 		return
 	}
 
@@ -286,7 +286,7 @@ func (s *Server) setRuleEnabledStatus(w http.ResponseWriter, r *http.Request, en
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "rule not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "toggle_failed", err.Error())
+		writeInternalError(w, r, "toggle_failed", "failed to update alert rule", err)
 		return
 	}
 

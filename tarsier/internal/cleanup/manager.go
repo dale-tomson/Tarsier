@@ -59,6 +59,7 @@ type CleanupManagerConfig struct {
 	BatchSize      int
 	BatchPause     time.Duration
 	Sleeper        func(context.Context, time.Duration) error
+	PruneSessions  func(context.Context) error
 }
 
 // CleanupManager coordinates planning, reporting, delivery, pruning, and compaction.
@@ -70,6 +71,7 @@ type CleanupManager struct {
 	deliverer      *ReportDeliverer
 	maintainer     PostCleanupMaintainer
 	executor       *RetentionExecutor
+	pruneSessions  func(context.Context) error
 	running        atomic.Bool
 	stopCh         chan struct{}
 	wg             sync.WaitGroup
@@ -123,6 +125,7 @@ func NewCleanupManager(cfg CleanupManagerConfig) (*CleanupManager, error) {
 		deliverer:      cfg.Deliverer,
 		maintainer:     cfg.Maintainer,
 		executor:       executor,
+		pruneSessions:  cfg.PruneSessions,
 		stopCh:         make(chan struct{}),
 	}, nil
 }
@@ -529,28 +532,41 @@ func (m *CleanupManager) Start(ctx context.Context) {
 					_, _ = m.Run(ctx, "scheduled", false)
 				}
 
-				// 3. Hourly exited container prune (at minute 0 of each hour)
-				if now.UTC().Minute() == 0 && m.executor != nil {
-					cutoffTS := m.containersCutoffTS(now.UTC())
-					if pruned, err := m.executor.PruneExitedContainers(ctx, cutoffTS); err != nil {
-						log.Printf("[cleanup] hourly exited container prune failed: %v", err)
-					} else if pruned > 0 {
-						log.Printf("[cleanup] hourly prune: removed %d expired exited containers", pruned)
-					}
-
-					logsDir := ""
-					if m.cfg != nil && m.cfg.Storage.Path != "" {
-						logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
-					}
-					if prunedSources, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir); err != nil {
-						log.Printf("[cleanup] hourly orphaned container source prune failed: %v", err)
-					} else if prunedSources > 0 {
-						log.Printf("[cleanup] hourly prune: removed %d orphaned container sources", prunedSources)
-					}
-				}
+				// 3. Hourly maintenance (at minute 0 of each hour)
+				m.runHourlyMaintenance(ctx, now)
 			}
 		}
 	}()
+}
+
+func (m *CleanupManager) runHourlyMaintenance(ctx context.Context, now time.Time) {
+	if now.UTC().Minute() != 0 {
+		return
+	}
+	if m.pruneSessions != nil {
+		if err := m.pruneSessions(ctx); err != nil {
+			log.Printf("[cleanup] hourly session prune failed: %v", err)
+		}
+	}
+	if m.executor == nil {
+		return
+	}
+	cutoffTS := m.containersCutoffTS(now.UTC())
+	if pruned, err := m.executor.PruneExitedContainers(ctx, cutoffTS); err != nil {
+		log.Printf("[cleanup] hourly exited container prune failed: %v", err)
+	} else if pruned > 0 {
+		log.Printf("[cleanup] hourly prune: removed %d expired exited containers", pruned)
+	}
+
+	logsDir := ""
+	if m.cfg != nil && m.cfg.Storage.Path != "" {
+		logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
+	}
+	if prunedSources, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir); err != nil {
+		log.Printf("[cleanup] hourly orphaned container source prune failed: %v", err)
+	} else if prunedSources > 0 {
+		log.Printf("[cleanup] hourly prune: removed %d orphaned container sources", prunedSources)
+	}
 }
 
 // Stop cleanly terminates background tickers.

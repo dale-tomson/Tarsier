@@ -747,3 +747,56 @@ func TestValidateCronFieldCases(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateConfig_TrustedProxies(t *testing.T) {
+	cases := []struct {
+		name    string
+		proxies []string
+		wantErr bool
+	}{
+		{"empty", nil, false},
+		{"valid ip", []string{"10.0.0.5"}, false},
+		{"valid cidr", []string{"10.0.0.0/8", "2001:db8::/32"}, false},
+		{"invalid ip", []string{"not-an-ip"}, true},
+		{"invalid cidr", []string{"10.0.0.0/33"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.Server.TrustedProxies = tc.proxies
+			err := Validate(cfg)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %v, got nil", tc.proxies)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %v: %v", tc.proxies, err)
+			}
+		})
+	}
+}
+
+func TestConfigSanitized_RedactsHeartbeatURL(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"healthchecks url", "https://hc-ping.com/1234-secret-uuid", "https://hc-ping.com/********"},
+		{"path and query", "https://uptime.example.com/api/push/abc?status=up", "https://uptime.example.com/********"},
+		{"empty", "", ""},
+		{"invalid", "://invalid-url", "********"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.Heartbeat.URL = tc.raw
+			sanitized := cfg.Sanitized()
+			if sanitized.Heartbeat.URL != tc.want {
+				t.Errorf("Sanitized Heartbeat.URL = %q, want %q", sanitized.Heartbeat.URL, tc.want)
+			}
+			if cfg.Heartbeat.URL != tc.raw {
+				t.Errorf("original Heartbeat.URL mutated: got %q, want %q", cfg.Heartbeat.URL, tc.raw)
+			}
+		})
+	}
+}

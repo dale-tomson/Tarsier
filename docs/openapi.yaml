@@ -1075,18 +1075,10 @@ components:
       type: object
       required:
         - status
-        - uptime_seconds
-        - version
       properties:
         status:
           type: string
           example: ok
-        uptime_seconds:
-          type: integer
-          example: 3600
-        version:
-          type: string
-          example: 0.1.1
 
     LoginRequest:
       type: object

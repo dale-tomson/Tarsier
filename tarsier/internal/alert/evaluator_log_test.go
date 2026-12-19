@@ -3,6 +3,7 @@ package alert
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -492,5 +493,74 @@ func TestLogEvaluatorDroppedCountIncrementsOnSaturation(t *testing.T) {
 	}
 	if got := evaluator.DroppedCount(); got != 10 {
 		t.Fatalf("expected DroppedCount() == 10 on saturation, got %d", got)
+	}
+}
+
+func TestLogEvaluator_RedactsSecretsInSamples(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{"bearer token", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload", "eyJhbGciOiJIUzI1NiJ9"},
+		{"password value", "login failed password=hunter2 for user", "hunter2"},
+		{"url credentials", "connecting to https://user:pass@db.internal/app", "pass@"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactLogSample(tc.line)
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("expected [REDACTED] in %q", got)
+			}
+			if strings.Contains(got, tc.secret) {
+				t.Errorf("secret %q leaked in %q", tc.secret, got)
+			}
+		})
+	}
+
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(context.Background(), tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ctx := context.Background()
+	ruleStore := NewRuleStore(dbStore.Config)
+	if _, err := ruleStore.CreateRule(ctx, AlertRule{
+		Name:          "Secret Sample",
+		Kind:          "log",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "api",
+		ConditionJSON: `{"pattern":"failed","is_regex":false,"ignore_case":true,"min_level":0,"threshold":1,"window_sec":60}`,
+		Channels:      []string{"email"},
+	}); err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	ruleCache := NewRuleCache(ruleStore)
+	_ = ruleCache.Reload(ctx)
+	clock := newFakeClock(time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC))
+	sink := &recordingSink{}
+	evaluator := NewLogEvaluator(ruleCache, nil, sink, clock)
+	evaluator.ProcessEntry(ctx, model.LogEntry{
+		SourceID:  "api",
+		Level:     model.LevelError,
+		Message:   []byte("request failed token=supersecrettoken123"),
+		Timestamp: clock.Now(),
+	})
+	var breach *EvalObservation
+	for _, o := range sink.Observations() {
+		if o.Breached {
+			cp := o
+			breach = &cp
+		}
+	}
+	if breach == nil {
+		t.Fatal("expected breach observation")
+	}
+	sample := breach.Details["sample_1"]
+	if !strings.Contains(sample, "[REDACTED]") || strings.Contains(sample, "supersecrettoken123") {
+		t.Fatalf("sample was not redacted: %q", sample)
 	}
 }

@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -194,7 +196,7 @@ func (s *Server) handleExportRules(w http.ResponseWriter, r *http.Request) {
 
 	rules, err := s.ruleStore.ListRules(r.Context())
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+		writeInternalError(w, r, "query_failed", "failed to list alert rules", err)
 		return
 	}
 
@@ -224,50 +226,24 @@ func (s *Server) handleImportRules(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		mode = "upsert"
 	}
-
-	existingRules, err := s.ruleStore.ListRules(r.Context())
-	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+	if mode != "upsert" && mode != "skip" {
+		auth.WriteJSONError(w, http.StatusBadRequest, "invalid_mode", "mode must be 'upsert' or 'skip'")
 		return
 	}
 
-	existingByName := make(map[string]alert.AlertRule)
-	for _, er := range existingRules {
-		existingByName[er.Name] = er
-	}
-
-	importedCount := 0
-	skippedCount := 0
-
-	for _, rule := range bundle.Rules {
-		existing, found := existingByName[rule.Name]
-		if found {
-			if mode == "skip" {
-				skippedCount++
-				continue
-			}
-			// Upsert mode
-			rule.ID = existing.ID
-			if _, err := s.ruleStore.UpdateRule(r.Context(), rule); err != nil {
-				auth.WriteJSONError(w, http.StatusBadRequest, "import_failed", fmt.Sprintf("failed to update rule %q: %v", rule.Name, err))
-				return
-			}
-			importedCount++
-		} else {
-			if _, err := s.ruleStore.CreateRule(r.Context(), rule); err != nil {
-				auth.WriteJSONError(w, http.StatusBadRequest, "import_failed", fmt.Sprintf("failed to create rule %q: %v", rule.Name, err))
-				return
-			}
-			importedCount++
+	result, err := s.ruleStore.ImportRules(r.Context(), bundle.Rules, mode)
+	if err != nil {
+		if errors.Is(err, alert.ErrRuleValidation) || errors.Is(err, alert.ErrRuleCapExceeded) {
+			auth.WriteJSONError(w, http.StatusBadRequest, "import_failed", err.Error())
+			return
 		}
+		writeInternalError(w, r, "import_failed", "failed to import alert rules", err)
+		return
 	}
 
 	s.reloadRuleCache()
 
-	auth.WriteJSON(w, http.StatusOK, map[string]any{
-		"imported": importedCount,
-		"skipped":  skippedCount,
-	})
+	auth.WriteJSON(w, http.StatusOK, result)
 }
 
 // handleAlertHistory queries historical alert incidents with keyset pagination.
@@ -309,7 +285,7 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 
 	events, err := s.ruleStore.ListAlertEvents(r.Context(), filter)
 	if err != nil {
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_failed", err.Error())
+		writeInternalError(w, r, "query_failed", "failed to get alert rule", err)
 		return
 	}
 
@@ -345,7 +321,8 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	if err := s.dispatcher.SendTest(ctx, channel); err != nil {
-		auth.WriteJSONError(w, http.StatusBadGateway, "test_failed", err.Error())
+		log.Printf("[api] %s %s (test_failed): %v", r.Method, r.URL.Path, err)
+		auth.WriteJSONError(w, http.StatusBadGateway, "test_failed", "failed to send test notification")
 		return
 	}
 

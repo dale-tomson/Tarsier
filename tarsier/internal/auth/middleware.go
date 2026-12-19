@@ -90,32 +90,77 @@ func WriteJSONError(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
+// ParseTrustedProxies parses IP or CIDR entries into networks.
+func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if strings.Contains(entry, "/") {
+			_, ipNet, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, err
+			}
+			nets = append(nets, ipNet)
+			continue
+		}
+		ip := net.ParseIP(entry)
+		if ip == nil {
+			return nil, errors.New("invalid IP address: " + entry)
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)})
+		} else {
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+		}
+	}
+	return nets, nil
+}
+
+func isTrustedProxy(ip net.IP, trustedProxies []*net.IPNet) bool {
+	for _, network := range trustedProxies {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractClientIP extracts the client IP address from r.RemoteAddr or trusted proxy headers.
-func ExtractClientIP(r *http.Request) string {
-	// Check X-Forwarded-For if present (first/leftmost IP represents original client)
+func ExtractClientIP(r *http.Request, trustedProxies []*net.IPNet) string {
+	peerHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || peerHost == "" {
+		peerHost = r.RemoteAddr
+	}
+	peerIP := net.ParseIP(peerHost)
+	if peerIP == nil || !isTrustedProxy(peerIP, trustedProxies) {
+		return peerHost
+	}
+
+	// Walk X-Forwarded-For right-to-left and use the first untrusted hop so clients
+	// cannot spoof the original address by prepending entries.
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
-		if len(parts) > 0 {
-			ip := strings.TrimSpace(parts[0])
-			if parsed := net.ParseIP(ip); parsed != nil {
-				return ip
+		for i := len(parts) - 1; i >= 0; i-- {
+			ipStr := strings.TrimSpace(parts[i])
+			parsed := net.ParseIP(ipStr)
+			if parsed == nil {
+				continue
+			}
+			if !isTrustedProxy(parsed, trustedProxies) {
+				return ipStr
 			}
 		}
 	}
 
 	// Check X-Real-IP
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		if parsed := net.ParseIP(xri); parsed != nil {
+		if parsed := net.ParseIP(xri); parsed != nil && !isTrustedProxy(parsed, trustedProxies) {
 			return xri
 		}
 	}
 
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-
-	return r.RemoteAddr
+	return peerHost
 }
 
 // IsSecureRequest checks if the request is served over HTTPS or behind a TLS-terminating proxy.
@@ -146,19 +191,21 @@ func SessionIDFromContext(ctx context.Context) (string, bool) {
 
 // Handlers bundles the HTTP handlers and middleware for auth.
 type Handlers struct {
-	auth     *Authenticator
-	sessions *SessionStore
-	limiter  *RateLimiter
-	baseURL  string
+	auth           *Authenticator
+	sessions       *SessionStore
+	limiter        *RateLimiter
+	baseURL        string
+	trustedProxies []*net.IPNet
 }
 
 // NewHandlers creates a new Handlers instance.
-func NewHandlers(auth *Authenticator, sessions *SessionStore, limiter *RateLimiter, baseURL string) *Handlers {
+func NewHandlers(auth *Authenticator, sessions *SessionStore, limiter *RateLimiter, baseURL string, trustedProxies []*net.IPNet) *Handlers {
 	return &Handlers{
-		auth:     auth,
-		sessions: sessions,
-		limiter:  limiter,
-		baseURL:  baseURL,
+		auth:           auth,
+		sessions:       sessions,
+		limiter:        limiter,
+		baseURL:        baseURL,
+		trustedProxies: trustedProxies,
 	}
 }
 
@@ -169,16 +216,10 @@ func (h *Handlers) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r)
+	clientIP := ExtractClientIP(r, h.trustedProxies)
 
 	// 1. IP Rate limit check
-	if allowed, retryAfter := h.limiter.Check(clientIP); !allowed {
-		secs := int(math.Ceil(retryAfter.Seconds()))
-		if secs < 1 {
-			secs = 1
-		}
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		WriteJSONError(w, http.StatusTooManyRequests, "rate_limited", "too many failed login attempts, please try again later")
+	if allowed := h.checkRateLimit(w, clientIP); !allowed {
 		return
 	}
 
@@ -190,15 +231,22 @@ func (h *Handlers) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	userKey := "user:" + strings.ToLower(strings.TrimSpace(req.Username))
+	if allowed := h.checkRateLimit(w, userKey); !allowed {
+		return
+	}
+
 	// 3. Verify credentials
 	if !h.auth.Authenticate(req.Username, req.Password) {
 		h.limiter.RecordFailure(clientIP)
+		h.limiter.RecordFailure(userKey)
 		WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid username or password")
 		return
 	}
 
-	// 4. Success: clear rate limiter state for IP
+	// 4. Success: clear rate limiter state for IP and username
 	h.limiter.RecordSuccess(clientIP)
+	h.limiter.RecordSuccess(userKey)
 
 	// 5. Create session in DB and set cookie
 	isSecure := IsSecureRequest(r, h.baseURL)
@@ -210,6 +258,19 @@ func (h *Handlers) LoginHandler(w http.ResponseWriter, r *http.Request) {
 
 	http.SetCookie(w, cookie)
 	WriteJSON(w, http.StatusOK, UserResponse{Username: h.auth.AdminUser()})
+}
+
+func (h *Handlers) checkRateLimit(w http.ResponseWriter, key string) bool {
+	if allowed, retryAfter := h.limiter.Check(key); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		WriteJSONError(w, http.StatusTooManyRequests, "rate_limited", "too many failed login attempts, please try again later")
+		return false
+	}
+	return true
 }
 
 // LogoutHandler handles POST /api/v1/auth/logout.

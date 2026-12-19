@@ -130,7 +130,7 @@ func (s *Server) handleLogsQuery(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "source not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to query logs", err)
 		return
 	}
 
@@ -219,7 +219,7 @@ func (s *Server) handleLogsQuery(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_query", err.Error())
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "search_error", err.Error())
+		writeInternalError(w, r, "search_error", "failed to search logs", err)
 		return
 	}
 
@@ -283,7 +283,7 @@ func (s *Server) handleLogsContext(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "source not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", err.Error())
+		writeInternalError(w, r, "query_error", "failed to resolve log source", err)
 		return
 	}
 
@@ -312,7 +312,7 @@ func (s *Server) handleLogsContext(w http.ResponseWriter, r *http.Request) {
 			auth.WriteJSONError(w, http.StatusNotFound, "not_found", "log record not found")
 			return
 		}
-		auth.WriteJSONError(w, http.StatusInternalServerError, "context_error", err.Error())
+		writeInternalError(w, r, "context_error", "failed to load log context", err)
 		return
 	}
 

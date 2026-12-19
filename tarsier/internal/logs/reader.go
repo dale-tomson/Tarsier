@@ -42,7 +42,7 @@ type LogQuery struct {
 
 // LogRecord represents a single matching log record returned by the query engine.
 type LogRecord struct {
-	ID       string                // e.g., "<date>:<blockOffset>:<recIdx>" or "mem:<seq>"
+	ID       string // e.g., "<date>:<blockOffset>:<recIdx>" or "mem:<seq>"
 	SourceID int64
 	TS       int64                 // UTC nanoseconds
 	TSSrc    model.TimestampSource // 0..3
@@ -385,6 +385,21 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 }
 
 // ReadContext retrieves surrounding lines (up to `before` preceding and `after` succeeding) for recordID.
+func isValidDateString(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, recordID string, before, after int) ([]LogRecord, int, error) {
 	if before < 0 {
 		before = 20
@@ -435,12 +450,15 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 	}
 
 	targetDate := parts[0]
+	if !isValidDateString(targetDate) {
+		return nil, 0, ErrRecordNotFound
+	}
 	targetOffset, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
+	if err != nil || targetOffset < 0 {
 		return nil, 0, ErrRecordNotFound
 	}
 	targetRecIdx, err := strconv.Atoi(parts[2])
-	if err != nil {
+	if err != nil || targetRecIdx < 0 {
 		return nil, 0, ErrRecordNotFound
 	}
 

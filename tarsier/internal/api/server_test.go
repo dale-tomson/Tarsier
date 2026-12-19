@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -282,8 +283,81 @@ func TestHealthz_Unauthenticated(t *testing.T) {
 	if data["status"] != "ok" {
 		t.Errorf("expected status 'ok', got %q", data["status"])
 	}
-	if data["version"] != "test-0.5.0" {
-		t.Errorf("expected version 'test-0.5.0', got %q", data["version"])
+	if _, ok := data["version"]; ok {
+		t.Errorf("expected no version key in /healthz response, got %q", data["version"])
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	_, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	paths := []string{"/", "/static/css/app.css", "/healthz", "/api/v1/auth/me"}
+	for _, p := range paths {
+		t.Run(p, func(t *testing.T) {
+			resp, err := client.Get(ts.URL + p)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", p, err)
+			}
+			defer resp.Body.Close()
+
+			if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+			}
+			if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
+				t.Errorf("X-Frame-Options = %q, want DENY", got)
+			}
+			if got := resp.Header.Get("Referrer-Policy"); got != "same-origin" {
+				t.Errorf("Referrer-Policy = %q, want same-origin", got)
+			}
+			csp := resp.Header.Get("Content-Security-Policy")
+			if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+				t.Errorf("unexpected CSP: %q", csp)
+			}
+		})
+	}
+}
+
+func TestCSRFMiddleware(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		origin     string
+		fetchSite  string
+		wantStatus int
+	}{
+		{"cross origin rejected", http.MethodPost, "/api/v1/auth/logout", "https://evil.example", "", http.StatusForbidden},
+		{"cross-site fetch rejected", http.MethodPost, "/api/v1/auth/logout", "", "cross-site", http.StatusForbidden},
+		{"same-site fetch rejected", http.MethodPost, "/api/v1/auth/logout", "", "same-site", http.StatusForbidden},
+		{"same-origin accepted", http.MethodPost, "/api/v1/auth/logout", "http://localhost:8080", "same-origin", http.StatusOK},
+		{"no headers accepted", http.MethodPost, "/api/v1/auth/logout", "", "", http.StatusOK},
+		{"safe method allowed", http.MethodGet, "/api/v1/auth/me", "https://evil.example", "cross-site", http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cookie, err := srv.sessions.CreateSession(context.Background(), false)
+			if err != nil {
+				t.Fatalf("CreateSession failed: %v", err)
+			}
+			req := httptest.NewRequest(tc.method, "http://localhost:8080"+tc.path, nil)
+			req.AddCookie(cookie)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -641,5 +715,39 @@ func TestFrontendBundle_SizeBudgetUnder100KB(t *testing.T) {
 
 	if totalGzipBytes > maxBudgetBytes {
 		t.Fatalf("total gzipped UI bundle (%d bytes) exceeds 100 KB budget (%d bytes)", totalGzipBytes, maxBudgetBytes)
+	}
+}
+
+func TestAPIHandlers_DoNotLeakInternalErrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/rules", nil)
+	writeInternalError(rec, req, "query_failed", "failed to list alert rules", fmt.Errorf("sqlite3: no such table: alert_rule"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	body := strings.ToLower(rec.Body.String())
+	for _, leaked := range []string{"sqlite", "no such table", "alert_rule"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("response leaked %q: %s", leaked, rec.Body.String())
+		}
+	}
+}
+
+func TestAlertsAPI_ListRulesDoesNotLeakDBError(t *testing.T) {
+	srv, store, _, _ := setupAlertsTestServer(t)
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/rules", nil)
+	rec := httptest.NewRecorder()
+	srv.handleListRules(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	body := strings.ToLower(rec.Body.String())
+	for _, leaked := range []string{"sqlite", "no such table", "database is closed"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("response leaked %q: %s", leaked, rec.Body.String())
+		}
 	}
 }

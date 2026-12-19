@@ -1066,3 +1066,33 @@ func TestEnforceLogsSizeCap_CountsOnlyEvictedIdx(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupManager_PrunesExpiredSessions(t *testing.T) {
+	cfg := config.NewDefaultConfig()
+	mgr, err := NewCleanupManager(CleanupManagerConfig{
+		Config: cfg,
+		PruneSessions: func(ctx context.Context) error {
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCleanupManager failed: %v", err)
+	}
+	mgr.executor = nil
+
+	called := 0
+	mgr.pruneSessions = func(ctx context.Context) error {
+		called++
+		return nil
+	}
+
+	// Non-zero minute must not prune.
+	mgr.runHourlyMaintenance(context.Background(), time.Date(2026, 11, 15, 12, 15, 0, 0, time.UTC))
+	if called != 0 {
+		t.Fatalf("expected no prune at minute 15, got %d calls", called)
+	}
+	mgr.runHourlyMaintenance(context.Background(), time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC))
+	if called != 1 {
+		t.Fatalf("expected prune at minute 0 without executor, got %d calls", called)
+	}
+}

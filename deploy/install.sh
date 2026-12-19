@@ -235,6 +235,26 @@ if [ ! -f "$ENV_FILE" ]; then
     ' "$ENV_FILE" > "${ENV_FILE}.tmp" && mv "${ENV_FILE}.tmp" "$ENV_FILE"
   fi
 
+  # Match the container UID/GID to the invoking user so ./data is writable.
+  USER_UID="$(id -u)"
+  USER_GID="$(id -g)"
+  awk -v uid="$USER_UID" -v gid="$USER_GID" '
+    /^TARSIER_UID=/ { print "TARSIER_UID=" uid; next }
+    /^TARSIER_GID=/ { print "TARSIER_GID=" gid; next }
+    { print }
+  ' "$ENV_FILE" > "${ENV_FILE}.tmp" && mv "${ENV_FILE}.tmp" "$ENV_FILE"
+
+  # Detect the host Docker socket group so the non-root container can read it.
+  if [ -S /var/run/docker.sock ]; then
+    DOCKER_SOCK_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)"
+    if [ -n "$DOCKER_SOCK_GID" ]; then
+      awk -v gid="$DOCKER_SOCK_GID" '
+        /^DOCKER_GID=/ { print "DOCKER_GID=" gid; next }
+        { print }
+      ' "$ENV_FILE" > "${ENV_FILE}.tmp" && mv "${ENV_FILE}.tmp" "$ENV_FILE"
+    fi
+  fi
+
   log_success "Created .env with secure session secret"
 else
   log_warn "Existing .env found. Keeping your current configuration."
