@@ -25,11 +25,18 @@ type WriteFunc func(ctx context.Context, tx *sql.Tx) error
 // outside an explicit BEGIN ... COMMIT transaction block.
 type RawWriteFunc func(ctx context.Context, conn *sql.Conn) error
 
+const (
+	jobStateQueued    int32 = 0
+	jobStateCancelled int32 = 1
+	jobStateStarted   int32 = 2
+)
+
 type writeJob struct {
 	ctx   context.Context
 	fn    WriteFunc
 	rawFn RawWriteFunc
 	done  chan error // buffered with capacity 1 for sync execution; nil for fire-and-forget
+	state atomic.Int32
 }
 
 // WriterStats captures runtime counters for the single-writer worker.
@@ -43,7 +50,7 @@ type WriterStats struct {
 // pinned to an isolated read-write *sql.DB handle configured with SetMaxOpenConns(1).
 type Writer struct {
 	rw       *sql.DB
-	jobs     chan writeJob
+	jobs     chan *writeJob
 	stop     chan struct{}
 	done     chan struct{}
 	mu       sync.RWMutex
@@ -60,7 +67,7 @@ func NewWriter(rw *sql.DB, queueSize int) *Writer {
 
 	w := &Writer{
 		rw:   rw,
-		jobs: make(chan writeJob, queueSize),
+		jobs: make(chan *writeJob, queueSize),
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
@@ -78,7 +85,7 @@ func (w *Writer) ExecSync(ctx context.Context, fn WriteFunc) error {
 	}
 
 	done := make(chan error, 1)
-	job := writeJob{
+	job := &writeJob{
 		ctx:  ctx,
 		fn:   fn,
 		done: done,
@@ -99,7 +106,11 @@ func (w *Writer) ExecSync(ctx context.Context, fn WriteFunc) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		if job.state.CompareAndSwap(jobStateQueued, jobStateCancelled) {
+			return ctx.Err()
+		}
+		// Worker already claimed the job and will report the true commit/rollback outcome.
+		return <-done
 	}
 }
 
@@ -113,7 +124,7 @@ func (w *Writer) ExecRawSync(ctx context.Context, fn RawWriteFunc) error {
 	}
 
 	done := make(chan error, 1)
-	job := writeJob{
+	job := &writeJob{
 		ctx:   ctx,
 		rawFn: fn,
 		done:  done,
@@ -134,7 +145,11 @@ func (w *Writer) ExecRawSync(ctx context.Context, fn RawWriteFunc) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		if job.state.CompareAndSwap(jobStateQueued, jobStateCancelled) {
+			return ctx.Err()
+		}
+		// Worker already claimed the job and will report the true commit/rollback outcome.
+		return <-done
 	}
 }
 
@@ -148,7 +163,7 @@ func (w *Writer) TryEnqueue(fn WriteFunc) error {
 		return ErrWriterClosed
 	}
 
-	job := writeJob{
+	job := &writeJob{
 		ctx:  context.Background(),
 		fn:   fn,
 		done: nil,
@@ -201,7 +216,7 @@ func (w *Writer) worker() {
 	}
 }
 
-func (w *Writer) executeJob(job writeJob) {
+func (w *Writer) executeJob(job *writeJob) {
 	var err error
 	defer func() {
 		if r := recover(); r != nil {
@@ -216,16 +231,24 @@ func (w *Writer) executeJob(job writeJob) {
 		err = job.ctx.Err()
 		return
 	}
+	if !job.state.CompareAndSwap(jobStateQueued, jobStateStarted) {
+		err = job.ctx.Err()
+		return
+	}
+
+	// Once claimed, the job must run to its real outcome; database/sql would otherwise
+	// auto-rollback the transaction when the caller's context expires.
+	runCtx := context.WithoutCancel(job.ctx)
 
 	if job.rawFn != nil {
-		conn, connErr := w.rw.Conn(job.ctx)
+		conn, connErr := w.rw.Conn(runCtx)
 		if connErr != nil {
 			err = fmt.Errorf("acquire rw conn: %w", connErr)
 			return
 		}
 		defer conn.Close()
 
-		if execErr := job.rawFn(job.ctx, conn); execErr != nil {
+		if execErr := job.rawFn(runCtx, conn); execErr != nil {
 			err = execErr
 			return
 		}
@@ -233,7 +256,7 @@ func (w *Writer) executeJob(job writeJob) {
 		return
 	}
 
-	tx, beginErr := w.rw.BeginTx(job.ctx, nil)
+	tx, beginErr := w.rw.BeginTx(runCtx, nil)
 	if beginErr != nil {
 		err = fmt.Errorf("begin tx: %w", beginErr)
 		return
@@ -246,7 +269,7 @@ func (w *Writer) executeJob(job writeJob) {
 		}
 	}()
 
-	if execErr := job.fn(job.ctx, tx); execErr != nil {
+	if execErr := job.fn(runCtx, tx); execErr != nil {
 		_ = tx.Rollback()
 		err = execErr
 		return

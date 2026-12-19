@@ -272,6 +272,94 @@ func TestBatchWriter_SizeAndTimerFlush(t *testing.T) {
 	}
 }
 
+func TestWriter_ExecSync_QueuedTimeoutAborts(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	block := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- store.Config.Writer.ExecSync(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			<-block
+			return nil
+		})
+	}()
+
+	// Give the worker a moment to claim the first job.
+	time.Sleep(20 * time.Millisecond)
+
+	var called atomic.Bool
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	err = store.Config.Writer.ExecSync(shortCtx, func(ctx context.Context, tx *sql.Tx) error {
+		called.Store(true)
+		return nil
+	})
+	close(block)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if <-firstDone != nil {
+		t.Fatalf("first job failed")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if called.Load() {
+		t.Fatalf("expired queued job must not execute")
+	}
+}
+
+func TestWriter_ExecSync_StartedJobReturnsRealCommitResult(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	err = store.Config.Writer.ExecSync(shortCtx, func(ctx context.Context, tx *sql.Tx) error {
+		time.Sleep(60 * time.Millisecond)
+		_, execErr := tx.ExecContext(context.Background(), "INSERT INTO kv (key, value) VALUES ('started', 'yes');")
+		return execErr
+	})
+	if err != nil {
+		t.Fatalf("expected real commit result nil, got %v", err)
+	}
+	var val string
+	if err := store.Config.QueryRO().QueryRow("SELECT value FROM kv WHERE key = 'started';").Scan(&val); err != nil {
+		t.Fatalf("expected committed row: %v", err)
+	}
+}
+
+func TestWriter_ExecRawSync_StartedJobReturnsRealResult(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	err = store.Config.Writer.ExecRawSync(shortCtx, func(ctx context.Context, conn *sql.Conn) error {
+		time.Sleep(60 * time.Millisecond)
+		_, execErr := conn.ExecContext(context.Background(), "INSERT INTO kv (key, value) VALUES ('raw_started', 'yes');")
+		return execErr
+	})
+	if err != nil {
+		t.Fatalf("expected real raw result nil, got %v", err)
+	}
+	var val string
+	if err := store.Config.QueryRO().QueryRow("SELECT value FROM kv WHERE key = 'raw_started';").Scan(&val); err != nil {
+		t.Fatalf("expected raw committed row: %v", err)
+	}
+}
+
 func TestWriter_BoundedQueueBackpressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
