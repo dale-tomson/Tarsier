@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -943,5 +944,464 @@ func TestRuleSwap_PurgesChangedPreservesUntouched(t *testing.T) {
 	}
 	if !metUntouchedBreached {
 		t.Errorf("expected metUntouched activeBreach to remain true")
+	}
+}
+
+func TestRestoredMetricAlertResolvesAfterRestart(t *testing.T) {
+	tests := []struct {
+		name         string
+		forSec       int
+		wantState    AlertState
+		wantRecovery bool
+	}{
+		{name: "firing", forSec: 0, wantState: StateFiring, wantRecovery: true},
+		{name: "pending", forSec: 60, wantState: StatePending, wantRecovery: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbStore, err := db.Open(ctx, t.TempDir())
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer dbStore.Close()
+
+			ruleStore := NewRuleStore(dbStore.Config)
+			rule, err := ruleStore.CreateRule(ctx, AlertRule{
+				Name:           "restored metric " + tc.name,
+				Kind:           "metric",
+				Enabled:        true,
+				Severity:       "warning",
+				Target:         "host",
+				ConditionJSON:  `{"metric":"cpu_pct","operator":">","threshold":85.0}`,
+				ForSec:         tc.forSec,
+				CooldownSec:    300,
+				Channels:       []string{"discord"},
+				NotifyRecovery: true,
+			})
+			if err != nil {
+				t.Fatalf("create rule: %v", err)
+			}
+			cache := NewRuleCache(ruleStore)
+			if err := cache.Reload(ctx); err != nil {
+				t.Fatalf("cache.Reload: %v", err)
+			}
+
+			t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+			clock := newFakeClock(t0)
+			disp := &mockDispatcher{}
+			sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+			hot := metrics.NewHotCache(100, 180)
+			evaluator := NewMetricEvaluator(cache, hot, sm, clock)
+
+			hot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 95.0, TS: t0.Unix()})
+			evaluator.EvalOnce(ctx)
+
+			states := sm.AllStates()
+			if len(states) != 1 || states[0].State != tc.wantState {
+				t.Fatalf("expected %s state, got %+v", tc.wantState, states)
+			}
+			if tc.wantRecovery && len(disp.Notifications()) != 1 {
+				t.Fatalf("expected firing notification before restart, got %d", len(disp.Notifications()))
+			}
+
+			// Simulate restart: fresh state machine restores from config.db and fresh evaluator seeds from it.
+			clock.Advance(10 * time.Second)
+			freshDisp := &mockDispatcher{}
+			freshSM := NewStateMachine(cache, ruleStore, dbStore.Config, freshDisp, clock)
+			if err := freshSM.Restore(ctx); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			if len(freshSM.AllStates()) != 1 {
+				t.Fatalf("expected 1 restored state, got %+v", freshSM.AllStates())
+			}
+			freshHot := metrics.NewHotCache(100, 180)
+			freshEval := NewMetricEvaluator(cache, freshHot, freshSM, clock)
+			freshEval.SeedFromState(freshSM.AllStates())
+
+			freshHot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 50.0, TS: clock.Now().Unix()})
+			freshEval.EvalOnce(ctx)
+
+			if len(freshSM.ActiveAlerts()) != 0 {
+				t.Fatalf("expected restored alert to resolve, got %+v", freshSM.ActiveAlerts())
+			}
+			if tc.wantRecovery {
+				notifs := freshDisp.Notifications()
+				if len(notifs) != 1 || notifs[0].State != "resolved" {
+					t.Fatalf("expected 1 resolved notification, got %+v", notifs)
+				}
+				events, listErr := ruleStore.ListAlertEvents(ctx, EventFilter{RuleID: rule.ID})
+				if listErr != nil {
+					t.Fatalf("ListAlertEvents: %v", listErr)
+				}
+				if len(events) != 1 || events[0].State != "resolved" || events[0].Resolved == 0 {
+					t.Fatalf("expected resolved alert_event, got %+v", events)
+				}
+			} else if len(freshDisp.Notifications()) != 0 {
+				t.Fatalf("expected no notifications for cleared pending alert, got %+v", freshDisp.Notifications())
+			}
+		})
+	}
+}
+
+func TestContainerImmediateRuleResolutionByEventType(t *testing.T) {
+	tests := []struct {
+		name          string
+		ruleEvent     string
+		triggerAction string
+	}{
+		{name: "oom", ruleEvent: "oom", triggerAction: "oom"},
+		{name: "die", ruleEvent: "die", triggerAction: "die"},
+		{name: "stop", ruleEvent: "stop", triggerAction: "stop"},
+		{name: "restart", ruleEvent: "restart", triggerAction: "restart"},
+		{name: "down", ruleEvent: "down", triggerAction: "die"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbStore, err := db.Open(ctx, t.TempDir())
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer dbStore.Close()
+
+			ruleStore := NewRuleStore(dbStore.Config)
+			_, err = ruleStore.CreateRule(ctx, AlertRule{
+				Name:           "immediate-" + tc.name,
+				Kind:           "container",
+				Enabled:        true,
+				Severity:       "critical",
+				Target:         "container:*",
+				ConditionJSON:  `{"events":["` + tc.ruleEvent + `"],"threshold":1,"window_sec":0}`,
+				ForSec:         0,
+				CooldownSec:    300,
+				Channels:       []string{"discord"},
+				NotifyRecovery: true,
+			})
+			if err != nil {
+				t.Fatalf("create rule: %v", err)
+			}
+			cache := NewRuleCache(ruleStore)
+			if err := cache.Reload(ctx); err != nil {
+				t.Fatalf("cache.Reload: %v", err)
+			}
+
+			clock := newFakeClock(time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC))
+			disp := &mockDispatcher{}
+			sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+			evaluator := NewContainerEvaluator(cache, sm, clock)
+
+			evaluator.OnContainerEvent(ctx, docker.ContainerEvent{
+				ContainerName: "app",
+				Action:        tc.triggerAction,
+				TS:            clock.Now().Unix(),
+			})
+			if len(sm.ActiveAlerts()) != 1 {
+				t.Fatalf("expected firing alert for %s event, got %+v", tc.triggerAction, sm.ActiveAlerts())
+			}
+
+			clock.Advance(time.Second)
+			evaluator.OnContainerEvent(ctx, docker.ContainerEvent{
+				ContainerName: "app",
+				Action:        "start",
+				TS:            clock.Now().Unix(),
+			})
+			if len(sm.ActiveAlerts()) != 0 {
+				t.Fatalf("expected alert resolved on start event, got %+v", sm.ActiveAlerts())
+			}
+		})
+	}
+}
+
+func TestMetricRecoveryRetriedAfterDBWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbStore, err := db.Open(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = dbStore.Close()
+		}
+	}()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	rule, err := ruleStore.CreateRule(ctx, AlertRule{
+		Name:           "retry recovery",
+		Kind:           "metric",
+		Enabled:        true,
+		Severity:       "warning",
+		Target:         "host",
+		ConditionJSON:  `{"metric":"cpu_pct","operator":">","threshold":85.0}`,
+		ForSec:         0,
+		CooldownSec:    300,
+		Channels:       []string{"discord"},
+		NotifyRecovery: true,
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	hot := metrics.NewHotCache(100, 180)
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	evaluator := NewMetricEvaluator(cache, hot, sm, clock)
+
+	hot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 95.0, TS: t0.Unix()})
+	evaluator.EvalOnce(ctx)
+	if len(sm.ActiveAlerts()) != 1 {
+		t.Fatalf("expected firing alert, got %+v", sm.ActiveAlerts())
+	}
+
+	if err := dbStore.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	dbClosed = true
+
+	clock.Advance(10 * time.Second)
+	hot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 50.0, TS: clock.Now().Unix()})
+	evaluator.EvalOnce(ctx)
+
+	key := metricTargetKey{ruleID: rule.ID, target: "host"}
+	if !sm.HasActiveState(rule.ID, "host") {
+		t.Fatalf("expected active state retained after failed recovery write")
+	}
+	evaluator.mu.Lock()
+	retained := evaluator.activeBreach[key]
+	evaluator.mu.Unlock()
+	if !retained {
+		t.Fatalf("expected evaluator to retain breach marker after failed recovery write")
+	}
+
+	reopened, err := db.Open(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+	sm.dbHandle = reopened.Config
+	sm.ruleStore = NewRuleStore(reopened.Config)
+
+	clock.Advance(10 * time.Second)
+	hot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 50.0, TS: clock.Now().Unix()})
+	evaluator.EvalOnce(ctx)
+
+	if sm.HasActiveState(rule.ID, "host") {
+		t.Fatalf("expected recovery to succeed after DB restored")
+	}
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected 0 active alerts after recovery, got %+v", sm.ActiveAlerts())
+	}
+	evaluator.mu.Lock()
+	cleared := !evaluator.activeBreach[key]
+	evaluator.mu.Unlock()
+	if !cleared {
+		t.Fatalf("expected evaluator breach marker cleared after confirmed recovery")
+	}
+	notifs := disp.Notifications()
+	if len(notifs) != 2 || notifs[1].State != "resolved" {
+		t.Fatalf("expected firing and resolved notifications, got %+v", notifs)
+	}
+}
+
+func TestContainerWindowRuleWithForSecFiresAfterSweep(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	rule, err := ruleStore.CreateRule(ctx, AlertRule{
+		Name:          "container restart loop sustained",
+		Kind:          "container",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "container:*",
+		ConditionJSON: `{"events":["restart"],"threshold":3,"window_sec":300}`,
+		ForSec:        30,
+		CooldownSec:   300,
+		Channels:      []string{"discord"},
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	evaluator := NewContainerEvaluator(cache, sm, clock)
+
+	for i := 0; i < 3; i++ {
+		evaluator.OnContainerEvent(ctx, docker.ContainerEvent{
+			ContainerName: "app",
+			Action:        "restart",
+			TS:            clock.Now().Unix(),
+		})
+	}
+	states := sm.AllStates()
+	if len(states) != 1 || states[0].RuleID != rule.ID || states[0].State != StatePending {
+		t.Fatalf("expected pending state after threshold breach, got %+v", states)
+	}
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected no firing alert before for_sec elapses, got %+v", sm.ActiveAlerts())
+	}
+
+	clock.Advance(35 * time.Second)
+	evaluator.SweepWindows(ctx)
+	if len(sm.ActiveAlerts()) != 1 || sm.ActiveAlerts()[0].RuleID != rule.ID {
+		t.Fatalf("expected firing alert after for_sec elapses, got %+v", sm.ActiveAlerts())
+	}
+
+	clock.Advance(315 * time.Second)
+	evaluator.SweepWindows(ctx)
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected resolved alert after window expiry, got %+v", sm.ActiveAlerts())
+	}
+}
+
+func TestRestoredContainerWindowAlertResolvesAfterOneWindow(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	_, err = ruleStore.CreateRule(ctx, AlertRule{
+		Name:           "restored container window",
+		Kind:           "container",
+		Enabled:        true,
+		Severity:       "warning",
+		Target:         "container:*",
+		ConditionJSON:  `{"events":["restart"],"threshold":3,"window_sec":300}`,
+		ForSec:         0,
+		CooldownSec:    300,
+		Channels:       []string{"discord"},
+		NotifyRecovery: true,
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	evaluator := NewContainerEvaluator(cache, sm, clock)
+
+	for i := 0; i < 3; i++ {
+		evaluator.OnContainerEvent(ctx, docker.ContainerEvent{
+			ContainerName: "app",
+			Action:        "restart",
+			TS:            clock.Now().Unix(),
+		})
+	}
+	if len(sm.ActiveAlerts()) != 1 {
+		t.Fatalf("expected firing alert before restart, got %+v", sm.ActiveAlerts())
+	}
+
+	freshDisp := &mockDispatcher{}
+	freshSM := NewStateMachine(cache, ruleStore, dbStore.Config, freshDisp, clock)
+	if err := freshSM.Restore(ctx); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	freshEval := NewContainerEvaluator(cache, freshSM, clock)
+	freshEval.SeedFromState(freshSM.AllStates())
+
+	clock.Advance(30 * time.Second)
+	freshEval.SweepWindows(ctx)
+	if len(freshSM.ActiveAlerts()) != 1 {
+		t.Fatalf("expected alert still firing before window elapses, got %+v", freshSM.ActiveAlerts())
+	}
+
+	clock.Advance(270 * time.Second)
+	freshEval.SweepWindows(ctx)
+	if len(freshSM.ActiveAlerts()) != 0 {
+		t.Fatalf("expected restored container alert resolved after one window, got %+v", freshSM.ActiveAlerts())
+	}
+	notifs := freshDisp.Notifications()
+	if len(notifs) != 1 || notifs[0].State != "resolved" {
+		t.Fatalf("expected resolved notification, got %+v", notifs)
+	}
+}
+
+func TestMetricNoDataAlertFiresAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	_, err = ruleStore.CreateRule(ctx, AlertRule{
+		Name:          "host no data",
+		Kind:          "metric",
+		Enabled:       true,
+		Severity:      "critical",
+		Target:        "host",
+		ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":100.0,"no_data_sec":120}`,
+		ForSec:        0,
+		CooldownSec:   300,
+		Channels:      []string{"discord"},
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	hot := metrics.NewHotCache(100, 180)
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	evaluator := NewMetricEvaluator(cache, hot, sm, clock)
+
+	// Startup grace period: no sample at t=0 must not fire.
+	evaluator.EvalOnce(ctx)
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected no alert during startup grace period, got %+v", sm.ActiveAlerts())
+	}
+
+	clock.Advance(125 * time.Second)
+	evaluator.EvalOnce(ctx)
+	active := sm.ActiveAlerts()
+	if len(active) != 1 {
+		t.Fatalf("expected no-data alert firing at t=125s, got %+v", active)
+	}
+	if !strings.Contains(strings.ToLower(active[0].LastSummary), "no data") {
+		t.Fatalf("expected no data summary, got %q", active[0].LastSummary)
+	}
+	if active[0].LastDetails["status"] != "no_data" {
+		t.Fatalf("expected no_data detail status, got %+v", active[0].LastDetails)
+	}
+
+	clock.Advance(5 * time.Second)
+	hot.Record(model.MetricSample{Entity: "host", Metric: "cpu_pct", Value: 50.0, TS: clock.Now().Unix()})
+	evaluator.EvalOnce(ctx)
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected no-data alert to resolve when fresh samples resume, got %+v", sm.ActiveAlerts())
 	}
 }

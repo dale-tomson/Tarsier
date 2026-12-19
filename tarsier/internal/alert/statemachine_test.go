@@ -1080,3 +1080,226 @@ func TestStateMachine_StaleObservationDropped(t *testing.T) {
 		})
 	}
 }
+
+func TestCrashLoopNotificationSuppressedWithinCooldown(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(nil, nil, nil, disp, clock)
+
+	rule := &CompiledRule{
+		AlertRule: AlertRule{
+			ID:             501,
+			Name:           "Container Down / Exited",
+			Kind:           "container",
+			Enabled:        true,
+			Severity:       "critical",
+			Target:         "container:*",
+			ForSec:         0,
+			CooldownSec:    300,
+			Channels:       []string{"discord"},
+			NotifyRecovery: true,
+		},
+		ContainerCond: &ContainerCondition{Events: []string{"die", "down"}, Threshold: 1, WindowSec: 0},
+	}
+
+	observe := func(breached bool, summary string) {
+		sm.Observe(ctx, EvalObservation{
+			Rule:     rule,
+			Target:   "container:app",
+			Breached: breached,
+			Value:    1,
+			Summary:  summary,
+			At:       clock.Now(),
+		})
+	}
+
+	// t=0: die -> firing notification.
+	observe(true, "container app received die event")
+	if len(disp.Notifications()) != 1 || disp.Notifications()[0].State != "firing" {
+		t.Fatalf("t=0 expected 1 firing notification, got %+v", disp.Notifications())
+	}
+
+	// t=10: start -> resolved notification.
+	clock.Advance(10 * time.Second)
+	observe(false, "container app started")
+	if len(disp.Notifications()) != 2 || disp.Notifications()[1].State != "resolved" {
+		t.Fatalf("t=10 expected 1 resolved notification, got %+v", disp.Notifications())
+	}
+
+	// t=20: die within cooldown -> state fires but no notification.
+	clock.Advance(10 * time.Second)
+	observe(true, "container app received die event")
+	if len(disp.Notifications()) != 2 {
+		t.Fatalf("t=20 expected notification suppressed within cooldown, got %+v", disp.Notifications())
+	}
+	if len(sm.ActiveAlerts()) != 1 {
+		t.Fatalf("t=20 expected alert tracked as firing, got %+v", sm.ActiveAlerts())
+	}
+
+	// t=30: start -> suppressed incident sends no recovery notification.
+	clock.Advance(10 * time.Second)
+	observe(false, "container app started")
+	if len(disp.Notifications()) != 2 {
+		t.Fatalf("t=30 expected suppressed recovery notification, got %+v", disp.Notifications())
+	}
+
+	// t=350: cooldown elapsed -> next die notifies again.
+	clock.Advance(320 * time.Second)
+	observe(true, "container app received die event")
+	if len(disp.Notifications()) != 3 || disp.Notifications()[2].State != "firing" {
+		t.Fatalf("t=350 expected firing notification after cooldown, got %+v", disp.Notifications())
+	}
+}
+
+func TestOnRulesSwappedSendsRecoveryWhenNotifyRecoveryEnabled(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	rule, err := ruleStore.CreateRule(ctx, AlertRule{
+		Name:           "disk full recovery on disable",
+		Kind:           "metric",
+		Enabled:        true,
+		Severity:       "critical",
+		Target:         "disk:/",
+		ConditionJSON:  `{"metric":"disk_used_pct","operator":">=","threshold":90.0}`,
+		ForSec:         0,
+		CooldownSec:    300,
+		Channels:       []string{"discord"},
+		NotifyRecovery: true,
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+	compiled := cache.Snapshot().ByID[rule.ID]
+
+	sm.Observe(ctx, EvalObservation{
+		Rule:     compiled,
+		Target:   "disk:/",
+		Breached: true,
+		Value:    95,
+		Summary:  "disk full",
+		At:       t0,
+	})
+	if len(disp.Notifications()) != 1 || len(sm.ActiveAlerts()) != 1 {
+		t.Fatalf("expected firing alert before disable, got notifs=%d active=%d", len(disp.Notifications()), len(sm.ActiveAlerts()))
+	}
+
+	rule.Enabled = false
+	if _, err := ruleStore.UpdateRule(ctx, rule); err != nil {
+		t.Fatalf("UpdateRule: %v", err)
+	}
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	notifs := disp.Notifications()
+	if len(notifs) != 2 || notifs[1].State != "resolved" {
+		t.Fatalf("expected recovery notification on rule disable, got %+v", notifs)
+	}
+	if len(sm.ActiveAlerts()) != 0 {
+		t.Fatalf("expected active alert purged, got %+v", sm.ActiveAlerts())
+	}
+	events, err := ruleStore.ListAlertEvents(ctx, EventFilter{RuleID: rule.ID})
+	if err != nil {
+		t.Fatalf("ListAlertEvents: %v", err)
+	}
+	if len(events) != 1 || events[0].State != "resolved" || events[0].Resolved == 0 {
+		t.Fatalf("expected resolved alert_event, got %+v", events)
+	}
+}
+
+func TestSeverityEscalationPreservesStateOnRuleEdit(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	ruleStore := NewRuleStore(dbStore.Config)
+	rule, err := ruleStore.CreateRule(ctx, AlertRule{
+		Name:          "cpu escalation",
+		Kind:          "metric",
+		Enabled:       true,
+		Severity:      "warning",
+		Target:        "host",
+		ConditionJSON: `{"metric":"cpu_pct","operator":">","threshold":85.0}`,
+		ForSec:        0,
+		CooldownSec:   300,
+		Channels:      []string{"discord"},
+	})
+	if err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	cache := NewRuleCache(ruleStore)
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	disp := &mockDispatcher{}
+	sm := NewStateMachine(cache, ruleStore, dbStore.Config, disp, clock)
+
+	sm.Observe(ctx, EvalObservation{
+		Rule:     cache.Snapshot().ByID[rule.ID],
+		Target:   "host",
+		Breached: true,
+		Value:    90,
+		Summary:  "cpu 90",
+		At:       t0,
+	})
+	before := sm.ActiveAlerts()
+	if len(before) != 1 || before[0].State != StateFiring || before[0].ActiveEventID == 0 {
+		t.Fatalf("expected firing alert with event ID, got %+v", before)
+	}
+	initialEventID := before[0].ActiveEventID
+
+	rule.Severity = "critical"
+	if _, err := ruleStore.UpdateRule(ctx, rule); err != nil {
+		t.Fatalf("UpdateRule: %v", err)
+	}
+	if err := cache.Reload(ctx); err != nil {
+		t.Fatalf("cache.Reload: %v", err)
+	}
+
+	afterEdit := sm.ActiveAlerts()
+	if len(afterEdit) != 1 || afterEdit[0].ActiveEventID != initialEventID {
+		t.Fatalf("expected state preserved across severity edit, got %+v", afterEdit)
+	}
+
+	clock.Advance(10 * time.Second)
+	sm.Observe(ctx, EvalObservation{
+		Rule:     cache.Snapshot().ByID[rule.ID],
+		Target:   "host",
+		Breached: true,
+		Value:    95,
+		Summary:  "cpu 95",
+		At:       clock.Now(),
+	})
+
+	notifs := disp.Notifications()
+	if len(notifs) != 2 || notifs[1].State != "firing" || notifs[1].Severity != "critical" {
+		t.Fatalf("expected escalation notification at critical, got %+v", notifs)
+	}
+	final := sm.ActiveAlerts()
+	if len(final) != 1 || final[0].ActiveEventID != initialEventID || final[0].NotifiedSev != "critical" {
+		t.Fatalf("expected same incident escalated to critical, got %+v", final)
+	}
+}

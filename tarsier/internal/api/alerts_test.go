@@ -868,3 +868,131 @@ func TestAlertsAPI_HistoryCursorPagination(t *testing.T) {
 		})
 	}
 }
+
+func TestGetConfiguredChannels(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/channels", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get channels: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Configured []string `json:"configured"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode channels: %v", err)
+	}
+	foundEmail := false
+	for _, ch := range resp.Configured {
+		if ch == "email" {
+			foundEmail = true
+		}
+		if ch == "discord" {
+			t.Errorf("did not expect discord in configured channels, got %v", resp.Configured)
+		}
+	}
+	if !foundEmail {
+		t.Fatalf("expected email in configured channels, got %v", resp.Configured)
+	}
+}
+
+func TestCreateRuleChannelWarnings(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	createPayload := `{
+		"name": "Unconfigured Discord",
+		"kind": "metric",
+		"target": "host",
+		"severity": "warning",
+		"condition_json": "{\"metric\":\"cpu_pct\",\"operator\":\">\",\"threshold\":85.0}",
+		"for_sec": 0,
+		"cooldown_sec": 300,
+		"channels": ["discord"],
+		"enabled": true
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/rules", bytes.NewBufferString(createPayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create rule: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var created alert.AlertRule
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created rule: %v", err)
+	}
+	if len(created.ChannelWarnings) == 0 || !strings.Contains(strings.Join(created.ChannelWarnings, " "), "discord") {
+		t.Fatalf("expected discord warning on create, got %v", created.ChannelWarnings)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/alerts/rules", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list rules: expected 200, got %d", rec.Code)
+	}
+	var rules []RuleWithState
+	if err := json.Unmarshal(rec.Body.Bytes(), &rules); err != nil {
+		t.Fatalf("decode rules: %v", err)
+	}
+	if len(rules) != 1 || len(rules[0].ChannelWarnings) == 0 {
+		t.Fatalf("expected channel warnings in list response, got %+v", rules)
+	}
+
+	updatePayload := fmt.Sprintf(`{
+		"id": %d,
+		"name": "Unconfigured Discord",
+		"kind": "metric",
+		"target": "host",
+		"severity": "warning",
+		"condition_json": "{\"metric\":\"cpu_pct\",\"operator\":\">\",\"threshold\":85.0}",
+		"for_sec": 0,
+		"cooldown_sec": 300,
+		"channels": ["email", "discord"],
+		"enabled": true
+	}`, created.ID)
+	req = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/alerts/rules/%d", created.ID), bytes.NewBufferString(updatePayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update rule: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated alert.AlertRule
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated rule: %v", err)
+	}
+	joined := strings.Join(updated.ChannelWarnings, " ")
+	if !strings.Contains(joined, "discord") || strings.Contains(joined, "\"email\"") {
+		t.Fatalf("expected only discord warning on update, got %v", updated.ChannelWarnings)
+	}
+}
+
+func TestSystemHealthIncludesLogEvaluatorDropped(t *testing.T) {
+	srv, store, cookie, _ := setupAlertsTestServer(t)
+	defer store.Close()
+
+	srv.logDroppedFunc = func() uint64 { return 42 }
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/health", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("system health: expected 200, got %d", rec.Code)
+	}
+	var resp SystemHealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode system health: %v", err)
+	}
+	if resp.LogEvaluatorDropped != 42 {
+		t.Fatalf("expected log_evaluator_dropped 42, got %d", resp.LogEvaluatorDropped)
+	}
+}

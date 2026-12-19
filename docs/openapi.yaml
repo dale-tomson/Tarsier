@@ -1558,6 +1558,12 @@ components:
           type: integer
           description: Sustained duration before firing
           default: 60
+        cooldown_sec:
+          type: integer
+          description: Minimum seconds between repeat notifications while firing; 0 = notify once per incident (no repeat)
+          default: 300
+          minimum: 0
+          maximum: 604800
         channels:
           type: array
           items:

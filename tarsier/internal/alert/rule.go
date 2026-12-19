@@ -18,6 +18,7 @@ type MetricCondition struct {
 	Metric    string  `json:"metric"`   // e.g. "cpu_pct", "mem_used_pct", "disk_used_pct", "load1"
 	Operator  string  `json:"operator"` // ">" | ">=" | "<" | "<=" | "=="
 	Threshold float64 `json:"threshold"`
+	NoDataSec int     `json:"no_data_sec,omitempty"` // 0 = disabled; >0 fires when no fresh sample for this many seconds
 }
 
 // LogCondition defines evaluation parameters for streaming log pattern matches.
@@ -47,11 +48,13 @@ type AlertRule struct {
 	Target         string    `json:"target"`   // e.g. "host", "disk:*", "container:*", "*", "source-name"
 	ConditionJSON  string    `json:"condition_json"`
 	ForSec         int       `json:"for_sec"`      // 0..86400
-	CooldownSec    int       `json:"cooldown_sec"` // 0..604800 (default 300)
+	CooldownSec    int       `json:"cooldown_sec"` // 0..604800 (0 = notify once per incident, no repeat; default 300)
 	Channels       []string  `json:"channels"`     // subset of {"email", "discord"}
 	NotifyRecovery bool      `json:"notify_recovery"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+	// ChannelWarnings is computed per API response and never persisted.
+	ChannelWarnings []string `json:"channel_warnings,omitempty"`
 }
 
 // CompiledRule encapsulates an AlertRule with pre-compiled matchers and condition structs.
@@ -92,25 +95,26 @@ var (
 		"disk_used_pct": true,
 	}
 	nonNegativeMetrics = map[string]bool{
-		"mem_total":        true,
-		"mem_available":    true,
-		"mem_used":         true,
-		"mem_cached":       true,
-		"mem_limit":        true,
-		"swap_total":       true,
-		"swap_used":        true,
-		"disk_total_bytes": true,
-		"disk_avail_bytes": true,
-		"disk_used_bytes":  true,
-		"disk_read_bps":    true,
-		"disk_write_bps":   true,
-		"blk_read_bps":     true,
-		"blk_write_bps":    true,
-		"net_rx_bps":       true,
-		"net_tx_bps":       true,
-		"load_1m":          true,
-		"load_5m":          true,
-		"load_15m":         true,
+		"mem_total":                   true,
+		"mem_available":               true,
+		"mem_used":                    true,
+		"mem_cached":                  true,
+		"mem_limit":                   true,
+		"swap_total":                  true,
+		"swap_used":                   true,
+		"disk_total_bytes":            true,
+		"disk_avail_bytes":            true,
+		"disk_used_bytes":             true,
+		"disk_read_bps":               true,
+		"disk_write_bps":              true,
+		"blk_read_bps":                true,
+		"blk_write_bps":               true,
+		"net_rx_bps":                  true,
+		"net_tx_bps":                  true,
+		"load_1m":                     true,
+		"load_5m":                     true,
+		"load_15m":                    true,
+		"log_evaluator_dropped_total": true,
 	}
 )
 
@@ -155,7 +159,7 @@ func validateMetricThreshold(rawMetric string, threshold float64) error {
 		return nil
 	}
 
-	return nil
+	return fmt.Errorf("unknown metric %q", rawMetric)
 }
 
 // CompileRule strictly validates an AlertRule and prepares zero-alloc/pre-compiled matchers.
@@ -233,6 +237,9 @@ func CompileRule(r AlertRule) (*CompiledRule, error) {
 		}
 		if !validOperators[mc.Operator] {
 			return nil, fmt.Errorf("metric condition: invalid operator %q", mc.Operator)
+		}
+		if mc.NoDataSec < 0 || mc.NoDataSec > MaxForSec {
+			return nil, fmt.Errorf("metric condition: no_data_sec %d out of range (0..%d)", mc.NoDataSec, MaxForSec)
 		}
 		compiled.MetricCond = &mc
 

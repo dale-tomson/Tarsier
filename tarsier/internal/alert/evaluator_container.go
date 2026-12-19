@@ -12,6 +12,11 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
 
+const (
+	maxRestoredImmediateContainers = MaxRulesCount * 64
+	restoredImmediateQuietSec      = 300
+)
+
 type containerWindowKey struct {
 	ruleID        int64
 	containerName string
@@ -21,15 +26,17 @@ type containerWindowState struct {
 	timestamps []int64 // bounded circular/slice buffer of event timestamps
 	breached   bool
 	lastTS     int64
+	seededAt   int64 // restore timestamp; recovery waits one WindowSec
 }
 
 // ContainerEvaluator evaluates container lifecycle events against active container rules.
 type ContainerEvaluator struct {
-	cache   *RuleCache
-	sink    ObservationSink
-	clock   model.Clock
-	mu      sync.Mutex
-	windows map[containerWindowKey]*containerWindowState
+	cache             *RuleCache
+	sink              ObservationSink
+	clock             model.Clock
+	mu                sync.Mutex
+	windows           map[containerWindowKey]*containerWindowState
+	restoredImmediate map[containerWindowKey]int64 // immediate rule key -> restored Since
 }
 
 // NewContainerEvaluator creates a new ContainerEvaluator.
@@ -38,10 +45,50 @@ func NewContainerEvaluator(cache *RuleCache, sink ObservationSink, clock model.C
 		clock = model.SystemClock{}
 	}
 	return &ContainerEvaluator{
-		cache:   cache,
-		sink:    sink,
-		clock:   clock,
-		windows: make(map[containerWindowKey]*containerWindowState),
+		cache:             cache,
+		sink:              sink,
+		clock:             clock,
+		windows:           make(map[containerWindowKey]*containerWindowState),
+		restoredImmediate: make(map[containerWindowKey]int64),
+	}
+}
+
+// SeedFromState restores tracking for firing/pending container alerts after a restart.
+func (e *ContainerEvaluator) SeedFromState(states []RuleTargetState) {
+	if e.cache == nil {
+		return
+	}
+	snap := e.cache.Snapshot()
+	if snap == nil {
+		return
+	}
+
+	nowSec := e.clock.Now().UTC().Unix()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, st := range states {
+		if st.State != StateFiring && st.State != StatePending {
+			continue
+		}
+		rule := snap.ByID[st.RuleID]
+		if rule == nil || rule.Kind != "container" || rule.ContainerCond == nil {
+			continue
+		}
+		name := strings.TrimPrefix(st.Target, "container:")
+		key := containerWindowKey{ruleID: st.RuleID, containerName: name}
+		cond := rule.ContainerCond
+		if cond.Threshold <= 1 && cond.WindowSec == 0 {
+			if len(e.restoredImmediate) >= maxRestoredImmediateContainers {
+				if _, exists := e.restoredImmediate[key]; !exists {
+					continue
+				}
+			}
+			e.restoredImmediate[key] = st.Since
+			continue
+		}
+		if _, exists := e.windows[key]; !exists {
+			e.windows[key] = &containerWindowState{breached: true, seededAt: nowSec}
+		}
 	}
 }
 
@@ -93,6 +140,7 @@ func (e *ContainerEvaluator) OnContainerEvent(ctx context.Context, ev docker.Con
 		isImmediate := cond.Threshold <= 1 && cond.WindowSec == 0
 
 		if isImmediate {
+			windowKey := containerWindowKey{ruleID: rule.ID, containerName: ev.ContainerName}
 			// Immediate single-event trigger (e.g. oom, die, stop)
 			eventMatched := false
 			for _, allowed := range cond.Events {
@@ -108,6 +156,10 @@ func (e *ContainerEvaluator) OnContainerEvent(ctx context.Context, ev docker.Con
 			}
 
 			if eventMatched {
+				e.mu.Lock()
+				delete(e.restoredImmediate, windowKey)
+				e.mu.Unlock()
+
 				summary := fmt.Sprintf("container %s received %s event", ev.ContainerName, evAction)
 				if ev.ExitCode != 0 {
 					summary = fmt.Sprintf("container %s received %s event (exit code %d)", ev.ContainerName, evAction, ev.ExitCode)
@@ -133,29 +185,24 @@ func (e *ContainerEvaluator) OnContainerEvent(ctx context.Context, ev docker.Con
 					At:       evTime,
 				})
 			} else if evAction == "start" {
-				// Container recovery: "start" clears "down" / "die" / "stop" alerts
-				tracksDown := false
-				for _, allowed := range cond.Events {
-					if allowed == "down" || allowed == "die" || allowed == "stop" {
-						tracksDown = true
-						break
-					}
-				}
-				if tracksDown {
-					e.sink.Observe(ctx, EvalObservation{
-						Rule:     rule,
-						Target:   target,
-						Breached: false,
-						Value:    0,
-						Summary:  fmt.Sprintf("container %s started", ev.ContainerName),
-						Details: map[string]string{
-							"container": ev.ContainerName,
-							"image":     ev.Image,
-							"event":     "start",
-						},
-						At: evTime,
-					})
-				}
+				// Any immediate container rule (down, die, stop, oom, restart) resolves when the container starts.
+				e.mu.Lock()
+				delete(e.restoredImmediate, windowKey)
+				e.mu.Unlock()
+
+				e.sink.Observe(ctx, EvalObservation{
+					Rule:     rule,
+					Target:   target,
+					Breached: false,
+					Value:    0,
+					Summary:  fmt.Sprintf("container %s started", ev.ContainerName),
+					Details: map[string]string{
+						"container": ev.ContainerName,
+						"image":     ev.Image,
+						"event":     "start",
+					},
+					At: evTime,
+				})
 			}
 			continue
 		}
@@ -211,27 +258,7 @@ func (e *ContainerEvaluator) OnContainerEvent(ctx context.Context, ev docker.Con
 		e.mu.Unlock()
 
 		if shouldFire && !wasBreached {
-			summary := fmt.Sprintf("container %s breached event threshold (%d %s in %ds)",
-				ev.ContainerName, validCount, strings.Join(cond.Events, ","), cond.WindowSec)
-
-			details := map[string]string{
-				"container":  ev.ContainerName,
-				"image":      ev.Image,
-				"events":     strings.Join(cond.Events, ","),
-				"count":      strconv.Itoa(validCount),
-				"threshold":  strconv.Itoa(cond.Threshold),
-				"window_sec": strconv.Itoa(cond.WindowSec),
-			}
-
-			e.sink.Observe(ctx, EvalObservation{
-				Rule:     rule,
-				Target:   target,
-				Breached: true,
-				Value:    float64(validCount),
-				Summary:  summary,
-				Details:  details,
-				At:       evTime,
-			})
+			e.sink.Observe(ctx, buildContainerWindowBreachObs(rule, ev.ContainerName, validCount, cond, evTime))
 		}
 	}
 }
@@ -277,7 +304,14 @@ func (e *ContainerEvaluator) SweepWindows(ctx context.Context) {
 		}
 		st.timestamps = pruned
 
-		if st.breached && validCount < cond.Threshold {
+		if st.breached && validCount >= cond.Threshold {
+			st.seededAt = 0
+			observations = append(observations, buildContainerWindowBreachObs(rule, key.containerName, validCount, cond, nowTime))
+		} else if st.breached && validCount < cond.Threshold {
+			if st.seededAt > 0 && nowSec-st.seededAt < int64(cond.WindowSec) {
+				continue
+			}
+			st.seededAt = 0
 			st.breached = false
 			target := "container:" + key.containerName
 
@@ -302,10 +336,57 @@ func (e *ContainerEvaluator) SweepWindows(ctx context.Context) {
 			delete(e.windows, key)
 		}
 	}
+
+	for key, since := range e.restoredImmediate {
+		rule := snap.ByID[key.ruleID]
+		if rule == nil || !rule.Enabled || rule.ContainerCond == nil {
+			delete(e.restoredImmediate, key)
+			continue
+		}
+		if nowSec-since < restoredImmediateQuietSec {
+			continue
+		}
+		delete(e.restoredImmediate, key)
+		observations = append(observations, EvalObservation{
+			Rule:     rule,
+			Target:   "container:" + key.containerName,
+			Breached: false,
+			Value:    0,
+			Summary:  fmt.Sprintf("container %s recovered (no activity after restart)", key.containerName),
+			Details: map[string]string{
+				"container": key.containerName,
+				"event":     "quiet_period",
+			},
+			At: nowTime,
+		})
+	}
 	e.mu.Unlock()
 
 	for _, obs := range observations {
 		e.sink.Observe(ctx, obs)
+	}
+}
+
+func buildContainerWindowBreachObs(rule *CompiledRule, containerName string, validCount int, cond *ContainerCondition, at time.Time) EvalObservation {
+	summary := fmt.Sprintf("container %s breached event threshold (%d %s in %ds)",
+		containerName, validCount, strings.Join(cond.Events, ","), cond.WindowSec)
+
+	details := map[string]string{
+		"container":  containerName,
+		"events":     strings.Join(cond.Events, ","),
+		"count":      strconv.Itoa(validCount),
+		"threshold":  strconv.Itoa(cond.Threshold),
+		"window_sec": strconv.Itoa(cond.WindowSec),
+	}
+
+	return EvalObservation{
+		Rule:     rule,
+		Target:   "container:" + containerName,
+		Breached: true,
+		Value:    float64(validCount),
+		Summary:  summary,
+		Details:  details,
+		At:       at,
 	}
 }
 
@@ -317,6 +398,11 @@ func (e *ContainerEvaluator) PurgeRule(ruleID int64) {
 	for k := range e.windows {
 		if k.ruleID == ruleID {
 			delete(e.windows, k)
+		}
+	}
+	for k := range e.restoredImmediate {
+		if k.ruleID == ruleID {
+			delete(e.restoredImmediate, k)
 		}
 	}
 }

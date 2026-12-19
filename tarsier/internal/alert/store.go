@@ -292,9 +292,6 @@ func (s *RuleStore) UpdateRule(ctx context.Context, r AlertRule) (AlertRule, err
 			return fmt.Errorf("update alert rule: %w", execErr)
 		}
 
-		// Reset stale state for this rule
-		_, _ = tx.ExecContext(ctx, "DELETE FROM alert_rule_state WHERE rule_id = ?", r.ID)
-
 		updated = compiled.AlertRule
 		updated.ID = r.ID
 		updated.Channels = compiled.Channels

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/metrics"
@@ -39,6 +40,8 @@ type MetricEvaluator struct {
 	hotCache     *metrics.HotCache
 	sink         ObservationSink
 	clock        model.Clock
+	startupAt    time.Time
+	lastEvalTS   atomic.Int64
 	mu           sync.Mutex
 	activeBreach map[metricTargetKey]bool // tracks rules/targets currently in breached state
 }
@@ -53,7 +56,33 @@ func NewMetricEvaluator(cache *RuleCache, hot *metrics.HotCache, sink Observatio
 		hotCache:     hot,
 		sink:         sink,
 		clock:        clock,
+		startupAt:    clock.Now().UTC(),
 		activeBreach: make(map[metricTargetKey]bool),
+	}
+}
+
+// SeedFromState marks restored firing/pending metric targets as previously breached
+// so a healthy reading after a restart emits a recovery observation.
+func (e *MetricEvaluator) SeedFromState(states []RuleTargetState) {
+	if e.cache == nil {
+		return
+	}
+	snap := e.cache.Snapshot()
+	if snap == nil {
+		return
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, st := range states {
+		if st.State != StateFiring && st.State != StatePending {
+			continue
+		}
+		rule := snap.ByID[st.RuleID]
+		if rule == nil || rule.Kind != "metric" {
+			continue
+		}
+		e.activeBreach[metricTargetKey{ruleID: st.RuleID, target: st.Target}] = true
 	}
 }
 
@@ -92,8 +121,14 @@ func NormalizeMetricName(metric string) string {
 	}
 }
 
+// LastEvalAt returns the Unix timestamp of the most recent EvalOnce call.
+func (e *MetricEvaluator) LastEvalAt() int64 {
+	return e.lastEvalTS.Load()
+}
+
 // EvalOnce executes a single evaluation pass across all active metric rules.
 func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
+	e.lastEvalTS.Store(e.clock.Now().UTC().Unix())
 	if e.cache == nil || e.hotCache == nil || e.sink == nil {
 		return
 	}
@@ -127,8 +162,6 @@ func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
 			wasBreached := e.activeBreach[key]
 			if breached {
 				e.activeBreach[key] = true
-			} else {
-				delete(e.activeBreach, key)
 			}
 			e.mu.Unlock()
 
@@ -143,37 +176,62 @@ func (e *MetricEvaluator) EvalOnce(ctx context.Context) {
 					Details:  details,
 					At:       now,
 				})
+
+				if !breached {
+					stillActive := false
+					if checker, ok := e.sink.(activeStateChecker); ok {
+						stillActive = checker.HasActiveState(rule.ID, target)
+					}
+					if !stillActive {
+						e.mu.Lock()
+						delete(e.activeBreach, key)
+						e.mu.Unlock()
+					}
+				}
 			}
 		}
 	}
 
 	// Automatic recovery for disappeared targets (e.g. unmounted disk)
+	var disappearedKeys []metricTargetKey
 	var recoveryObs []EvalObservation
 	e.mu.Lock()
 	for key := range e.activeBreach {
 		if !currentTickTargets[key] {
-			delete(e.activeBreach, key)
-			// Target disappeared; emit recovery observation
 			rule := snap.ByID[key.ruleID]
-			if rule != nil {
-				recoveryObs = append(recoveryObs, EvalObservation{
-					Rule:     rule,
-					Target:   key.target,
-					Breached: false,
-					Value:    0,
-					Summary:  fmt.Sprintf("%s recovered (target no longer active)", key.target),
-					Details: map[string]string{
-						"status": "target inactive",
-					},
-					At: now,
-				})
+			if rule == nil {
+				delete(e.activeBreach, key)
+				continue
 			}
+			disappearedKeys = append(disappearedKeys, key)
+			recoveryObs = append(recoveryObs, EvalObservation{
+				Rule:     rule,
+				Target:   key.target,
+				Breached: false,
+				Value:    0,
+				Summary:  fmt.Sprintf("%s recovered (target no longer active)", key.target),
+				Details: map[string]string{
+					"status": "target inactive",
+				},
+				At: now,
+			})
 		}
 	}
 	e.mu.Unlock()
 
-	for _, obs := range recoveryObs {
+	for i, obs := range recoveryObs {
 		e.sink.Observe(ctx, obs)
+
+		key := disappearedKeys[i]
+		stillActive := false
+		if checker, ok := e.sink.(activeStateChecker); ok {
+			stillActive = checker.HasActiveState(key.ruleID, key.target)
+		}
+		if !stillActive {
+			e.mu.Lock()
+			delete(e.activeBreach, key)
+			e.mu.Unlock()
+		}
 	}
 }
 
@@ -233,8 +291,20 @@ func (e *MetricEvaluator) evaluateTarget(rule *CompiledRule, target string, now 
 	if !ok && metric != cond.Metric {
 		pt, ok = e.hotCache.GetLatest(target, cond.Metric)
 	}
-	if !ok || (now.Unix()-pt.TS > 60) {
-		// Skip if no point or point is older than 60s
+	staleLimit := int64(60)
+	if cond.NoDataSec > 0 {
+		staleLimit = int64(cond.NoDataSec)
+	}
+	if !ok || (now.Unix()-pt.TS > staleLimit) {
+		if cond.NoDataSec > 0 && now.Sub(e.startupAt) >= time.Duration(cond.NoDataSec)*time.Second {
+			summary := fmt.Sprintf("%s %s has no data for > %s", target, metric, FormatDuration(cond.NoDataSec))
+			details := map[string]string{
+				"target": target,
+				"metric": metric,
+				"status": "no_data",
+			}
+			return true, 0, summary, details, true
+		}
 		return false, 0, "", nil, false
 	}
 

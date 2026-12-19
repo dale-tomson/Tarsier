@@ -668,6 +668,265 @@ func (m *mockNotifier) Send(ctx context.Context, n Notification) error {
 	return nil
 }
 
+func TestOutboxPersistsAndDeliversAfterOutageAndRestart(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	failing := &mockNotifier{
+		name: "discord",
+		sendFunc: func(ctx context.Context, n Notification) error {
+			return errors.New("provider down")
+		},
+	}
+	disp, err := NewDispatcher(config.NotifiersConfig{}, dbStore,
+		WithNotifier("discord", failing),
+		WithRetryBackoffs([]time.Duration{time.Millisecond}),
+		WithAttemptTimeout(50*time.Millisecond),
+		WithOutboxInterval(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	// Allow the startup outbox scan to finish before dispatching.
+	time.Sleep(20 * time.Millisecond)
+
+	disp.Dispatch([]string{"discord"}, Notification{
+		Rule:     "outage alert",
+		Target:   "host",
+		Severity: "critical",
+		State:    "firing",
+		Summary:  "discord is down",
+		At:       time.Now().UTC(),
+	})
+
+	closeCtx, closeCancel := context.WithTimeout(ctx, 2*time.Second)
+	if err := disp.Close(closeCtx); err != nil {
+		closeCancel()
+		t.Fatalf("Close: %v", err)
+	}
+	closeCancel()
+
+	var count int
+	if err := dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox").Scan(&count); err != nil {
+		t.Fatalf("count outbox rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 persisted outbox row after outage, got %d", count)
+	}
+
+	delivered := make(chan Notification, 1)
+	healthy := &mockNotifier{
+		name: "discord",
+		sendFunc: func(ctx context.Context, n Notification) error {
+			delivered <- n
+			return nil
+		},
+	}
+	disp2, err := NewDispatcher(config.NotifiersConfig{}, dbStore,
+		WithNotifier("discord", healthy),
+		WithOutboxInterval(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher restart: %v", err)
+	}
+	defer disp2.Close(context.Background())
+
+	select {
+	case n := <-delivered:
+		if n.Rule != "outage alert" {
+			t.Fatalf("unexpected delivered notification: %+v", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for outbox notification delivery after restart")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox").Scan(&count); err != nil {
+			t.Fatalf("count outbox rows after delivery: %v", err)
+		}
+		if count == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected outbox empty after delivery, got %d rows", count)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestOutboxBoundedEvictsOldestInfoFirst(t *testing.T) {
+	ctx := context.Background()
+	dbStore, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer dbStore.Close()
+
+	if err := dbStore.Config.ExecWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for i := 0; i < 250; i++ {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO notification_outbox (event_id, channel, payload_json, severity, attempts, next_attempt_at, last_error, created_at)
+				VALUES (0, 'discord', '{}', 'critical', 0, 0, '', ?)`, i+1); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < 250; i++ {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO notification_outbox (event_id, channel, payload_json, severity, attempts, next_attempt_at, last_error, created_at)
+				VALUES (0, 'discord', '{}', 'info', 0, 0, '', ?)`, 1000+i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+
+	var oldestInfoID, oldestCriticalID int64
+	if err := dbStore.Config.QueryRO().QueryRowContext(ctx,
+		"SELECT id FROM notification_outbox WHERE severity = 'info' ORDER BY created_at ASC, id ASC LIMIT 1").Scan(&oldestInfoID); err != nil {
+		t.Fatalf("query oldest info: %v", err)
+	}
+	if err := dbStore.Config.QueryRO().QueryRowContext(ctx,
+		"SELECT id FROM notification_outbox WHERE severity = 'critical' ORDER BY created_at ASC, id ASC LIMIT 1").Scan(&oldestCriticalID); err != nil {
+		t.Fatalf("query oldest critical: %v", err)
+	}
+
+	newID, err := enqueueOutbox(ctx, dbStore.Config, 0, "discord", Notification{
+		Rule:     "new critical",
+		Severity: "critical",
+		State:    "firing",
+	})
+	if err != nil {
+		t.Fatalf("enqueueOutbox: %v", err)
+	}
+	if newID <= 0 {
+		t.Fatalf("expected positive inserted ID, got %d", newID)
+	}
+
+	var count int
+	if err := dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox").Scan(&count); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if count != maxOutboxEntries {
+		t.Fatalf("expected outbox count %d, got %d", maxOutboxEntries, count)
+	}
+
+	var oldInfoExists, oldCriticalExists, newExists int
+	_ = dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox WHERE id = ?", oldestInfoID).Scan(&oldInfoExists)
+	_ = dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox WHERE id = ?", oldestCriticalID).Scan(&oldCriticalExists)
+	_ = dbStore.Config.QueryRO().QueryRowContext(ctx, "SELECT COUNT(*) FROM notification_outbox WHERE id = ?", newID).Scan(&newExists)
+	if oldInfoExists != 0 {
+		t.Fatalf("expected oldest info row %d to be evicted", oldestInfoID)
+	}
+	if oldCriticalExists != 1 {
+		t.Fatalf("expected oldest critical row %d to be retained", oldestCriticalID)
+	}
+	if newExists != 1 {
+		t.Fatalf("expected newly inserted row %d to be retained", newID)
+	}
+}
+
+func TestReloadDrainsQueuedJobsWithFreshContext(t *testing.T) {
+	slow := &mockNotifier{
+		name: "discord",
+		sendFunc: func(ctx context.Context, n Notification) error {
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		},
+	}
+	disp, err := NewDispatcher(config.NotifiersConfig{
+		Discord: config.DiscordNotifierConfig{
+			Enabled:    true,
+			WebhookURL: "https://discord.com/api/webhooks/1/secret",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	defer disp.Close(context.Background())
+
+	oldWorker := disp.channels["discord"]
+	if oldWorker == nil {
+		t.Fatal("expected discord worker to be registered")
+	}
+	oldWorker.notifier = slow
+
+	results := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		oldWorker.queue <- dispatchJob{
+			notification: Notification{Rule: fmt.Sprintf("queued-%d", i), State: "firing"},
+			completion: func(channel string, err error) {
+				results <- err
+			},
+		}
+	}
+
+	disp.Reload(config.NotifiersConfig{})
+
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("queued job %d failed during reload drain: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for queued job %d to finish", i)
+		}
+	}
+}
+
+func TestJobTotalTimeoutCapsHungNotifier(t *testing.T) {
+	hung := &mockNotifier{
+		name: "discord",
+		sendFunc: func(ctx context.Context, n Notification) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	disp, err := NewDispatcher(config.NotifiersConfig{}, nil,
+		WithNotifier("discord", hung),
+		WithJobTimeout(50*time.Millisecond),
+		WithAttemptTimeout(200*time.Millisecond),
+		WithRetryBackoffs([]time.Duration{time.Second}),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	defer disp.Close(context.Background())
+
+	w := disp.channels["discord"]
+	if w == nil {
+		t.Fatal("expected discord worker")
+	}
+	result := make(chan error, 1)
+	start := time.Now()
+	w.queue <- dispatchJob{
+		notification: Notification{Rule: "hung", State: "firing"},
+		completion: func(channel string, err error) {
+			result <- err
+		},
+	}
+
+	select {
+	case err := <-result:
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error from hung notifier")
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("job took %v, expected ~50ms job timeout cap", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hung notifier job to finish")
+	}
+}
+
 // Unused imports check
 var (
 	_ = httptest.NewServer
