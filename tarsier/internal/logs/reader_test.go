@@ -812,3 +812,37 @@ func BenchmarkLogQueryEngine_1HourSingleSourceScan(b *testing.B) {
 		}
 	}
 }
+
+func TestReadContext_RejectsPathTraversal(t *testing.T) {
+	baseDir := t.TempDir()
+	// Create an .idx file outside the source directory to prove traversal is blocked.
+	if err := os.MkdirAll(filepath.Join(baseDir, "1"), 0755); err != nil {
+		t.Fatalf("mkdir source dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "2026-11-15.idx"), []byte("secret"), 0644); err != nil {
+		t.Fatalf("write outside idx: %v", err)
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{BaseDir: baseDir})
+	if err != nil {
+		t.Fatalf("NewLogQueryEngine failed: %v", err)
+	}
+
+	ids := []string{
+		"../2026-11-15:0:0",
+		"../../etc/passwd:0:0",
+		"2026/11/15:0:0",
+		"2026-11-15/../evil:0:0",
+		"not-a-date:0:0",
+		"2026-11-15:-1:0",
+		"2026-11-15:0:-1",
+	}
+	for _, id := range ids {
+		t.Run(id, func(t *testing.T) {
+			_, _, err := engine.ReadContext(context.Background(), 1, id, 1, 1)
+			if !errors.Is(err, ErrRecordNotFound) {
+				t.Fatalf("ReadContext(%q) error = %v, want ErrRecordNotFound", id, err)
+			}
+		})
+	}
+}
