@@ -105,6 +105,13 @@ func bootstrapMetrics(ctx context.Context, cfg *config.Config, store *db.Store) 
 	}
 
 	rollup := metrics.NewRollupEngine(store.Metrics, nil)
+	loc := time.UTC
+	if cfg.Server.Timezone != "" {
+		if loaded, loadErr := time.LoadLocation(cfg.Server.Timezone); loadErr == nil {
+			loc = loaded
+		}
+	}
+	rollup.SetLocation(loc)
 	go rollup.Start(ctx)
 
 	return ingestor, rollup, cleanupFn, nil

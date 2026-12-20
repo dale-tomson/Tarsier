@@ -130,12 +130,12 @@ func TestHostMetricsAPI_AutoTierSelection(t *testing.T) {
 		// 3. Seed sample_1m (points from now-100m to now)
 		for i := 0; i < 100; i++ {
 			ts := now.Unix() - int64((100-i)*60)
-			_, _ = tx.ExecContext(txCtx, "INSERT OR REPLACE INTO sample_1m VALUES (?, ?, ?, ?, ?);", sID, ts, 30.0, 10.0, 50.0)
+			_, _ = tx.ExecContext(txCtx, "INSERT OR REPLACE INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", sID, ts, 30.0, 10.0, 50.0)
 		}
 		// 4. Seed sample_5m (points from now-14d to now)
 		for i := 0; i < 100; i++ {
 			ts := now.Unix() - int64((100-i)*86400/2)
-			_, _ = tx.ExecContext(txCtx, "INSERT OR REPLACE INTO sample_5m VALUES (?, ?, ?, ?, ?);", sID, ts, 40.0, 15.0, 75.0)
+			_, _ = tx.ExecContext(txCtx, "INSERT OR REPLACE INTO sample_5m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", sID, ts, 40.0, 15.0, 75.0)
 		}
 		return nil
 	})
@@ -298,10 +298,10 @@ func TestDailyMetricsAPI_SummaryAndHistory(t *testing.T) {
 	// Seed today's sample_1m
 	todayMidnight := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC).Unix()
 	_ = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", hostCPU, todayMidnight+3600, 14.2, 5.0, 68.5)
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", hostRAM, todayMidnight+3600, 1450280000.0, 1000000000.0, 2100500000.0)
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", apiCPU, todayMidnight+3600, 4.1, 1.0, 28.3)
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", apiRAM, todayMidnight+3600, 74500000.0, 50000000.0, 118200000.0)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostCPU, todayMidnight+3600, 14.2, 5.0, 68.5)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostRAM, todayMidnight+3600, 1450280000.0, 1000000000.0, 2100500000.0)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", apiCPU, todayMidnight+3600, 4.1, 1.0, 28.3)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", apiRAM, todayMidnight+3600, 74500000.0, 50000000.0, 118200000.0)
 
 		// Seed mem_total in sample_raw
 		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_raw VALUES (?, ?, ?);", hostRAMTot, todayMidnight+3600, 4294967296.0)
@@ -309,10 +309,10 @@ func TestDailyMetricsAPI_SummaryAndHistory(t *testing.T) {
 		// Seed 7 days of historical sample_1d
 		for d := 1; d <= 7; d++ {
 			dayTS := todayMidnight - int64(d*86400)
-			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d VALUES (?, ?, ?, ?, ?);", hostCPU, dayTS, 12.0+float64(d), 5.0, 50.0+float64(d))
-			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d VALUES (?, ?, ?, ?, ?);", hostRAM, dayTS, 1390000000.0, 1000000000.0, 1980000000.0)
-			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d VALUES (?, ?, ?, ?, ?);", apiCPU, dayTS, 5.0+float64(d), 1.0, 30.0)
-			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d VALUES (?, ?, ?, ?, ?);", apiRAM, dayTS, 70000000.0, 50000000.0, 110000000.0)
+			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostCPU, dayTS, 12.0+float64(d), 5.0, 50.0+float64(d))
+			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostRAM, dayTS, 1390000000.0, 1000000000.0, 1980000000.0)
+			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", apiCPU, dayTS, 5.0+float64(d), 1.0, 30.0)
+			_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1d (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", apiRAM, dayTS, 70000000.0, 50000000.0, 110000000.0)
 		}
 		return nil
 	})

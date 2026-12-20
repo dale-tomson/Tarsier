@@ -11,6 +11,12 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
 
+const (
+	rollup1mBatchSpan int64 = 60 * 60  // 1 hour per write transaction
+	rollup5mBatchSpan int64 = 72 * 300 // 6 hours per write transaction
+	rollup1dBatchDays       = 7        // days per write transaction
+)
+
 // DailyStat represents computed aggregate stats for a series over a single day.
 type DailyStat struct {
 	SeriesID int64
@@ -26,6 +32,7 @@ type DailyStat struct {
 type RollupEngine struct {
 	handle *db.Handle
 	clock  model.Clock
+	loc    *time.Location
 
 	mu           sync.Mutex
 	last1mBucket int64
@@ -42,7 +49,33 @@ func NewRollupEngine(handle *db.Handle, clock model.Clock) *RollupEngine {
 	return &RollupEngine{
 		handle: handle,
 		clock:  clock,
+		loc:    time.UTC,
 	}
+}
+
+// SetLocation configures the timezone used for daily bucket boundaries.
+func (r *RollupEngine) SetLocation(loc *time.Location) {
+	if loc != nil {
+		r.loc = loc
+	}
+}
+
+func (r *RollupEngine) dayStartUnix(t time.Time) int64 {
+	local := t.In(r.loc)
+	y, m, d := local.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, r.loc).Unix()
+}
+
+func (r *RollupEngine) nextDayStartUnix(dayStart int64) int64 {
+	local := time.Unix(dayStart, 0).In(r.loc)
+	y, m, d := local.Date()
+	return time.Date(y, m, d+1, 0, 0, 0, 0, r.loc).Unix()
+}
+
+func (r *RollupEngine) prevDayStartUnix(dayStart int64) int64 {
+	local := time.Unix(dayStart, 0).In(r.loc)
+	y, m, d := local.Date()
+	return time.Date(y, m, d-1, 0, 0, 0, 0, r.loc).Unix()
 }
 
 // initWatermarks reads the highest completed bucket timestamps currently stored in rollup tables.
@@ -125,26 +158,36 @@ func (r *RollupEngine) rollup1m(ctx context.Context, nowUnix int64) error {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_1m (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_1m (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
     (ts / 60) * 60 AS bucket_ts,
     AVG(v)         AS avg,
     MIN(v)         AS min,
-    MAX(v)         AS max
+    MAX(v)         AS max,
+    COUNT(v)       AS count
 FROM sample_raw
 WHERE ts >= ? AND ts < ?
 GROUP BY series_id, bucket_ts;`
 
-	err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
-		_, execErr := tx.ExecContext(txCtx, query, startBucket, endBucket)
-		return execErr
-	})
-	if err != nil {
-		return err
+	for cur := startBucket; cur < endBucket; {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		batchEnd := cur + rollup1mBatchSpan
+		if batchEnd > endBucket {
+			batchEnd = endBucket
+		}
+		err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			_, execErr := tx.ExecContext(txCtx, query, cur, batchEnd)
+			return execErr
+		})
+		if err != nil {
+			return err
+		}
+		r.last1mBucket = batchEnd - 60
+		cur = batchEnd
 	}
-
-	r.last1mBucket = endBucket - 60
 	return nil
 }
 
@@ -174,39 +217,50 @@ func (r *RollupEngine) rollup5m(ctx context.Context, nowUnix int64) error {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_5m (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_5m (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
     (ts / 300) * 300 AS bucket_ts,
-    AVG(avg)         AS avg,
+    CAST(SUM(avg * count) AS REAL) / SUM(count) AS avg,
     MIN(min)         AS min,
-    MAX(max)         AS max
+    MAX(max)         AS max,
+    SUM(count)       AS count
 FROM sample_1m
 WHERE ts >= ? AND ts < ?
-GROUP BY series_id, bucket_ts;`
+GROUP BY series_id, bucket_ts
+HAVING SUM(count) > 0;`
 
-	err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
-		_, execErr := tx.ExecContext(txCtx, query, startBucket, endBucket)
-		return execErr
-	})
-	if err != nil {
-		return err
+	for cur := startBucket; cur < endBucket; {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		batchEnd := cur + rollup5mBatchSpan
+		if batchEnd > endBucket {
+			batchEnd = endBucket
+		}
+		err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			_, execErr := tx.ExecContext(txCtx, query, cur, batchEnd)
+			return execErr
+		})
+		if err != nil {
+			return err
+		}
+		r.last5mBucket = batchEnd - 300
+		cur = batchEnd
 	}
-
-	r.last5mBucket = endBucket - 300
 	return nil
 }
 
-// rollup1d aggregates completed UTC day buckets from sample_5m into sample_1d with a 1-day overlap.
+// rollup1d aggregates completed local-day buckets from sample_5m into sample_1d with a 1-day overlap.
 func (r *RollupEngine) rollup1d(ctx context.Context, nowUnix int64) error {
-	endDay := (nowUnix / 86400) * 86400
+	endDay := r.dayStartUnix(time.Unix(nowUnix, 0))
 	if endDay <= 0 {
 		return nil
 	}
 
 	var startDay int64
 	if r.last1dBucket > 0 {
-		startDay = r.last1dBucket - 86400 // 1-day overlap
+		startDay = r.prevDayStartUnix(r.last1dBucket)
 		if startDay < 0 {
 			startDay = 0
 		}
@@ -216,33 +270,56 @@ func (r *RollupEngine) rollup1d(ctx context.Context, nowUnix int64) error {
 		if !minTS.Valid || minTS.Int64 == 0 {
 			return nil
 		}
-		startDay = (minTS.Int64 / 86400) * 86400
+		startDay = r.dayStartUnix(time.Unix(minTS.Int64, 0))
 	}
 
 	if startDay >= endDay {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_1d (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_1d (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
-    (ts / 86400) * 86400 AS day_ts,
-    AVG(avg)             AS avg,
+    ? AS day_ts,
+    CAST(SUM(avg * count) AS REAL) / SUM(count) AS avg,
     MIN(min)             AS min,
-    MAX(max)             AS max
+    MAX(max)             AS max,
+    SUM(count)           AS count
 FROM sample_5m
 WHERE ts >= ? AND ts < ?
-GROUP BY series_id, day_ts;`
+GROUP BY series_id
+HAVING SUM(count) > 0;`
 
-	err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
-		_, execErr := tx.ExecContext(txCtx, query, startDay, endDay)
-		return execErr
-	})
-	if err != nil {
-		return err
+	for day := startDay; day < endDay; {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		batchEnd := day
+		for i := 0; i < rollup1dBatchDays && batchEnd < endDay; i++ {
+			batchEnd = r.nextDayStartUnix(batchEnd)
+		}
+		if batchEnd > endDay {
+			batchEnd = endDay
+		}
+
+		lastProcessed := day
+		err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			for d := day; d < batchEnd; {
+				next := r.nextDayStartUnix(d)
+				if _, execErr := tx.ExecContext(txCtx, query, d, d, next); execErr != nil {
+					return execErr
+				}
+				lastProcessed = d
+				d = next
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		r.last1dBucket = lastProcessed
+		day = batchEnd
 	}
-
-	r.last1dBucket = endDay - 86400
 	return nil
 }
 
@@ -250,13 +327,13 @@ GROUP BY series_id, day_ts;`
 // It queries sample_1m, falling back to sample_raw if sample_1m does not have rows yet.
 func (r *RollupEngine) QueryTodaySummary(ctx context.Context, entity string) ([]DailyStat, error) {
 	now := r.clock.Now()
-	todayStart := (now.Unix() / 86400) * 86400
+	todayStart := r.dayStartUnix(now)
 
 	query1m := `SELECT
     s.id,
     s.entity,
     s.metric,
-    AVG(m.avg) AS avg,
+    CAST(SUM(m.avg * m.count) AS REAL) / SUM(m.count) AS avg,
     MIN(m.min) AS min,
     MAX(m.max) AS max
 FROM sample_1m m
@@ -268,7 +345,7 @@ WHERE m.ts >= ?`
 		query1m += " AND s.entity = ?"
 		args = append(args, entity)
 	}
-	query1m += " GROUP BY s.id, s.entity, s.metric;"
+	query1m += " GROUP BY s.id, s.entity, s.metric HAVING SUM(m.count) > 0;"
 
 	rows, err := r.handle.RO.QueryContext(ctx, query1m, args...)
 	if err != nil {

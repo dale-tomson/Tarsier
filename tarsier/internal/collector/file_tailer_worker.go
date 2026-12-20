@@ -18,6 +18,9 @@ func (m *FileTailerManager) runTailer(t *fileTailer) {
 	// 1. Initial open and position calculation
 	if err := m.initTailerFile(t); err != nil {
 		// If initial open fails, retry on polling ticks
+		t.setStatus(false, err)
+	} else {
+		t.setStatus(true, nil)
 	}
 	defer func() {
 		if t.file != nil {
@@ -130,6 +133,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 	info, err := os.Stat(t.path)
 	if err != nil {
 		// File temporarily missing
+		t.setStatus(false, err)
 		return
 	}
 
@@ -140,6 +144,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 	if t.file == nil {
 		f, openErr := os.Open(t.path)
 		if openErr != nil {
+			t.setStatus(false, openErr)
 			return
 		}
 		t.file = f
@@ -158,6 +163,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 		f, openErr := os.Open(t.path)
 		if openErr != nil {
 			t.file = nil
+			t.setStatus(false, openErr)
 			return
 		}
 		t.file = f
@@ -174,6 +180,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 
 	// Case 3 — Read new bytes
 	m.readAvailableLines(t)
+	t.setStatus(true, nil)
 }
 
 // drainFileUntilEOF reads any final unread bytes from old file before closing it on rotation.
