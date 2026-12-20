@@ -58,8 +58,9 @@ type CleanupManagerConfig struct {
 	Maintainer     PostCleanupMaintainer
 	BatchSize      int
 	BatchPause     time.Duration
-	Sleeper        func(context.Context, time.Duration) error
-	PruneSessions  func(context.Context) error
+	Sleeper          func(context.Context, time.Duration) error
+	PruneSessions    func(context.Context) error
+	LogFileReleasers []LogFileReleaser
 }
 
 // CleanupManager coordinates planning, reporting, delivery, pruning, and compaction.
@@ -116,6 +117,7 @@ func NewCleanupManager(cfg CleanupManagerConfig) (*CleanupManager, error) {
 	if cfg.Sleeper != nil {
 		executor.SetSleeper(cfg.Sleeper)
 	}
+	executor.SetLogFileReleasers(cfg.LogFileReleasers...)
 
 	return &CleanupManager{
 		cfg:            cfg.Config,

@@ -158,6 +158,26 @@ func (m *IndexManager) getOrCreateFileLocked(idxPath, dir string) (*os.File, err
 	return f, nil
 }
 
+// ReleaseFile closes the cached .idx file handle for sourceID/date so cleanup can unlink it.
+func (m *IndexManager) ReleaseFile(sourceID int64, date string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	idxPath := filepath.Join(m.baseDir, strconv.FormatInt(sourceID, 10), date+".idx")
+	entry, exists := m.openFiles[idxPath]
+	if !exists {
+		return nil
+	}
+	delete(m.openFiles, idxPath)
+
+	syncErr := entry.file.Sync()
+	closeErr := entry.file.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 // Sync flushes all open index file descriptors.
 func (m *IndexManager) Sync() error {
 	m.mu.Lock()

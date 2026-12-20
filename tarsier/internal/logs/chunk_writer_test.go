@@ -405,3 +405,73 @@ func TestChunkWriter_StorageCapCallbackOrErrorPropagation(t *testing.T) {
 		t.Errorf("expected permission error when writing to read-only directory, got nil")
 	}
 }
+
+func TestChunkWriterManager_ReleaseFile(t *testing.T) {
+	t.Run("active_open_file", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewChunkWriterManager(ChunkWriterConfig{BaseDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close(context.Background())
+
+		ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("old")})
+		if err := mgr.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "7", "2026-11-15.chunk")
+		if len(mgr.openFiles) != 1 {
+			t.Fatalf("expected cached handle, got %d", len(mgr.openFiles))
+		}
+		if err := mgr.ReleaseFile(7, "2026-11-15"); err != nil {
+			t.Fatal(err)
+		}
+		if len(mgr.openFiles) != 0 {
+			t.Fatalf("expected handle released")
+		}
+		_ = os.Remove(path)
+		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("new")})
+		if err := mgr.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("expected fresh chunk file after release: %v", err)
+		}
+	})
+
+	t.Run("nonexistent_file", func(t *testing.T) {
+		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{BaseDir: t.TempDir()})
+		defer mgr.Close(context.Background())
+		if err := mgr.ReleaseFile(999, "2026-11-15"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("pending_buffer_same_date", func(t *testing.T) {
+		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{BaseDir: t.TempDir()})
+		defer mgr.Close(context.Background())
+		ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("pending")})
+		if err := mgr.ReleaseFile(7, "2026-11-15"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := mgr.buffers[7]; ok {
+			t.Fatalf("expected pending buffer to be dropped")
+		}
+	})
+
+	t.Run("pending_buffer_different_date", func(t *testing.T) {
+		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{BaseDir: t.TempDir()})
+		defer mgr.Close(context.Background())
+		ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("pending")})
+		if err := mgr.ReleaseFile(7, "2026-11-14"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := mgr.buffers[7]; !ok {
+			t.Fatalf("expected buffer for another date to be preserved")
+		}
+	})
+}

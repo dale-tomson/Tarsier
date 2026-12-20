@@ -1096,3 +1096,59 @@ func TestCleanupManager_PrunesExpiredSessions(t *testing.T) {
 		t.Fatalf("expected prune at minute 0 without executor, got %d calls", called)
 	}
 }
+
+func TestEnforceLogsSizeCap_ReleasesOpenChunkAndIdxHandles(t *testing.T) {
+	dataDir := t.TempDir()
+	logsDir := filepath.Join(dataDir, "logs")
+	idxMgr := logs.NewIndexManager(logsDir)
+	defer idxMgr.Close()
+
+	chunkMgr, err := logs.NewChunkWriterManager(logs.ChunkWriterConfig{
+		BaseDir:          logsDir,
+		BlockTargetBytes: 65536,
+		FlushInterval:    time.Hour,
+		OnBlockFlushed: func(meta logs.BlockMeta) {
+			_ = idxMgr.AppendBlock(meta)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chunkMgr.Close(context.Background())
+
+	ts := time.Now().UTC()
+	date := ts.Format("2006-01-02")
+	write := func(msg string) {
+		if err := chunkMgr.Write(model.LogEntry{
+			Timestamp: ts,
+			SourceID:  "1",
+			Message:   []byte(msg),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := chunkMgr.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("before cleanup deletion")
+
+	executor := NewRetentionExecutor(dataDir, nil, nil, 5000, 10*time.Millisecond)
+	executor.SetLogFileReleasers(chunkMgr, idxMgr)
+	deleted, _, _, err := executor.EnforceLogsSizeCap(1, date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted == 0 {
+		t.Fatalf("expected today's chunk to be deleted with tiny cap")
+	}
+	write("after cleanup deletion")
+
+	chunkPath := filepath.Join(logsDir, "1", date+".chunk")
+	idxPath := filepath.Join(logsDir, "1", date+".idx")
+	if info, err := os.Stat(chunkPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected fresh chunk file: %v", err)
+	}
+	if info, err := os.Stat(idxPath); err != nil || info.Size() != logs.IndexRecordSize {
+		t.Fatalf("expected fresh idx file: %v", err)
+	}
+}

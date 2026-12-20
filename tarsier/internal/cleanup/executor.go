@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,11 @@ type PruneStats struct {
 	Duration    time.Duration
 }
 
+// LogFileReleaser closes cached open file handles for a source/date before deletion.
+type LogFileReleaser interface {
+	ReleaseFile(sourceID int64, date string) error
+}
+
 // RetentionExecutor manages O(1) filesystem unlinks and non-blocking chunked SQLite pruning.
 type RetentionExecutor struct {
 	dataDir    string
@@ -35,6 +41,7 @@ type RetentionExecutor struct {
 	batchSize  int
 	batchPause time.Duration
 	sleeper    func(context.Context, time.Duration) error
+	releasers  []LogFileReleaser
 }
 
 // NewRetentionExecutor creates an initialized RetentionExecutor.
@@ -69,6 +76,24 @@ func NewRetentionExecutor(dataDir string, metricsDB, configDB *db.Handle, batchS
 func (e *RetentionExecutor) SetSleeper(sleeper func(context.Context, time.Duration) error) {
 	if sleeper != nil {
 		e.sleeper = sleeper
+	}
+}
+
+// SetLogFileReleasers registers managers that cache open log file handles.
+func (e *RetentionExecutor) SetLogFileReleasers(releasers ...LogFileReleaser) {
+	e.releasers = e.releasers[:0]
+	for _, r := range releasers {
+		if r != nil {
+			e.releasers = append(e.releasers, r)
+		}
+	}
+}
+
+func (e *RetentionExecutor) releaseHandles(sourceID int64, date string) {
+	for _, r := range e.releasers {
+		if err := r.ReleaseFile(sourceID, date); err != nil {
+			log.Printf("[cleanup] failed to release handles for source %d date %s: %v", sourceID, date, err)
+		}
 	}
 }
 
@@ -143,6 +168,9 @@ func (e *RetentionExecutor) DeleteExpiredChunks(chunks []ExpiredChunkFile) (int6
 		if lines, err := countIdxLines(chunk.IdxPath, buf); err == nil {
 			totalLines += lines
 		}
+
+		// Release cached handles before unlinking so writers do not keep orphaned inodes open.
+		e.releaseHandles(chunk.SourceID, chunk.Date)
 
 		// Remove chunk and idx files
 		_ = os.Remove(chunk.ChunkPath)
@@ -270,6 +298,8 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 		if lines, err := countIdxLines(p.idxPath, buf); err == nil {
 			deletedLines += lines
 		}
+
+		e.releaseHandles(p.sourceID, p.date)
 
 		_ = os.Remove(p.chunkPath)
 		_ = os.Remove(p.idxPath)

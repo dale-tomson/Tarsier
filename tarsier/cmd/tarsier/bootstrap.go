@@ -397,7 +397,7 @@ type cleanupComponents struct {
 }
 
 // bootstrapCleanup initializes pre-cleanup report deliverers, builders, maintainers, and manager.
-func bootstrapCleanup(ctx context.Context, cfg *config.Config, store *db.Store, pruneSessions func(context.Context) error) (*cleanupComponents, func(), error) {
+func bootstrapCleanup(ctx context.Context, cfg *config.Config, store *db.Store, pruneSessions func(context.Context) error, logSub *logSubsystem) (*cleanupComponents, func(), error) {
 	var cleanupSenders []cleanup.ReportSender
 	if cfg.Notifiers.Discord.WebhookURL != "" {
 		cleanupSenders = append(cleanupSenders, cleanup.NewDiscordReportSender(cfg.Notifiers.Discord, nil))
@@ -419,14 +419,19 @@ func bootstrapCleanup(ctx context.Context, cfg *config.Config, store *db.Store, 
 		log.Printf("Warning: failed to initialize cleanup report builder: %v", err)
 	}
 
+	var releasers []cleanup.LogFileReleaser
+	if logSub != nil {
+		releasers = append(releasers, logSub.chunkMgr, logSub.idxMgr)
+	}
 	cleanupMgr, err := cleanup.NewCleanupManager(cleanup.CleanupManagerConfig{
-		Config:         cfg,
-		Store:          store,
-		ReportBuilder:  reportBuilder,
-		TemplateEngine: tmplEngine,
-		Deliverer:      deliverer,
-		Maintainer:     maintainer,
-		PruneSessions:  pruneSessions,
+		Config:           cfg,
+		Store:            store,
+		ReportBuilder:    reportBuilder,
+		TemplateEngine:   tmplEngine,
+		Deliverer:        deliverer,
+		Maintainer:       maintainer,
+		PruneSessions:    pruneSessions,
+		LogFileReleasers: releasers,
 	})
 
 	var stopFn func()
