@@ -171,6 +171,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 		t.inode = diskInode
 		t.offset = 0
 		_, _ = f.Seek(0, io.SeekStart)
+		m.captureHeadSample(t)
 	}
 
 	// Case 1 — Inode Changed (e.g. logrotate rename + create)

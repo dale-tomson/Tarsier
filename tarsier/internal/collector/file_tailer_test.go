@@ -12,8 +12,83 @@ import (
 
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
+	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
+
+func TestFileTailer_TruncationRegrownPastOffset(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "app.log")
+	if err := os.WriteFile(logPath, []byte("first line\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ch := make(chan model.LogEntry, 10)
+	mgr := NewFileTailerManager(FileTailerConfig{
+		Sink:          model.LogChanSink(ch),
+		PollInterval:  20 * time.Millisecond,
+		FlushInterval: 50 * time.Millisecond,
+	})
+	tailer := &fileTailer{
+		sourceName: "app",
+		path:       logPath,
+		detector:   logs.NewSourceDetector(time.UTC, 4096),
+		ctx:        context.Background(),
+	}
+	if err := mgr.initTailerFile(tailer); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if tailer.file != nil {
+			_ = tailer.file.Close()
+		}
+	}()
+
+	mgr.pollFile(tailer)
+	select {
+	case e := <-ch:
+		if string(e.Message) != "first line" {
+			t.Fatalf("first line = %q", e.Message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first line")
+	}
+
+	// Truncate and immediately regrow past the previous offset with different content.
+	regrown := fmt.Sprintf("second line %s", string(bytes.Repeat([]byte("x"), 80)))
+	if err := os.WriteFile(logPath, []byte(regrown+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.pollFile(tailer)
+	select {
+	case e := <-ch:
+		if string(e.Message) != regrown {
+			t.Fatalf("regrown line = %q, want %q", e.Message, regrown)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for regrown line")
+	}
+
+	// Normal append must not trigger a truncation reset or duplicate prior content.
+	appended := "third line"
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(f, "\n%s\n", appended)
+	_ = f.Close()
+	// Note: the regrown write included a trailing newline; read loop consumes it on next poll.
+	mgr.pollFile(tailer)
+	select {
+	case e := <-ch:
+		if string(e.Message) != appended {
+			t.Fatalf("appended line = %q, want %q", e.Message, appended)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for appended line")
+	}
+}
 
 func TestFileTailer_StartupErrorRecordedInStatus(t *testing.T) {
 	ctx := context.Background()
