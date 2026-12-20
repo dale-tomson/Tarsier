@@ -3,8 +3,10 @@ package collector
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +46,15 @@ type FileTailerConfig struct {
 	DefaultTZ      *time.Location
 }
 
+// FileTailerStatus reports the current health of a configured log file tailer.
+type FileTailerStatus struct {
+	SourceName string `json:"source_name"`
+	Path       string `json:"path"`
+	Active     bool   `json:"active"`
+	LastError  string `json:"last_error,omitempty"`
+	Offset     int64  `json:"offset"`
+}
+
 // fileTailer tracks and polls an individual file on disk.
 type fileTailer struct {
 	sourceName string
@@ -56,10 +67,35 @@ type fileTailer struct {
 	lastTS int64
 	dirty  atomic.Bool
 
+	statusMu     sync.Mutex
+	active       bool
+	lastErr      string
+	statusOffset int64
+
 	detector *logs.SourceDetector
 
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+func (t *fileTailer) setStatus(active bool, err error) {
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	t.statusMu.Lock()
+	defer t.statusMu.Unlock()
+
+	prevErr := t.lastErr
+	prevActive := t.active
+	t.active = active
+	t.lastErr = errMsg
+	t.statusOffset = t.offset
+	if err != nil && (errMsg != prevErr || active != prevActive) {
+		log.Printf("[file-tailer] %s (%s): %v", t.sourceName, t.path, err)
+	} else if err == nil && prevErr != "" {
+		log.Printf("[file-tailer] %s (%s): recovered", t.sourceName, t.path)
+	}
 }
 
 // FileTailerManager discovers, spawns, and coordinates file tailer workers.
@@ -131,6 +167,32 @@ func NewFileTailerManager(cfg FileTailerConfig) *FileTailerManager {
 // DroppedLines returns the total count of lines dropped due to a full sink.
 func (m *FileTailerManager) DroppedLines() uint64 {
 	return m.droppedLines.Load()
+}
+
+// Statuses returns a snapshot of all tailer statuses sorted by source name.
+func (m *FileTailerManager) Statuses() []FileTailerStatus {
+	m.mu.RLock()
+	tailers := make([]*fileTailer, 0, len(m.tailers))
+	for _, t := range m.tailers {
+		tailers = append(tailers, t)
+	}
+	m.mu.RUnlock()
+
+	out := make([]FileTailerStatus, 0, len(tailers))
+	for _, t := range tailers {
+		t.statusMu.Lock()
+		status := FileTailerStatus{
+			SourceName: t.sourceName,
+			Path:       t.path,
+			Active:     t.active,
+			LastError:  t.lastErr,
+			Offset:     t.statusOffset,
+		}
+		t.statusMu.Unlock()
+		out = append(out, status)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SourceName < out[j].SourceName })
+	return out
 }
 
 // Start begins periodic glob discovery and tailing workers.

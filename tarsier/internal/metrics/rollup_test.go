@@ -27,6 +27,65 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+func TestRollup_BoundedCatchUpBatches(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+	sid, err := reg.GetOrCreate(ctx, "host", "cpu_pct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(txCtx, "INSERT INTO sample_raw (series_id, ts, v) VALUES (?, ?, ?);")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for m := 0; m < 150; m++ {
+			if _, err := stmt.ExecContext(txCtx, sid, base.Unix()+int64(m*60), float64(m+1)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clock := &testClock{t: base.Add(151 * time.Minute)}
+	engine := metrics.NewRollupEngine(store.Metrics, clock)
+	if err := engine.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var rows1m, rows5m int
+	if err := store.Metrics.QueryRO().QueryRow("SELECT COUNT(*) FROM sample_1m WHERE series_id = ?;", sid).Scan(&rows1m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Metrics.QueryRO().QueryRow("SELECT COUNT(*) FROM sample_5m WHERE series_id = ?;", sid).Scan(&rows5m); err != nil {
+		t.Fatal(err)
+	}
+	if rows1m != 150 || rows5m != 30 {
+		t.Fatalf("rows 1m=%d 5m=%d, want 150 and 30", rows1m, rows5m)
+	}
+
+	var avg5m float64
+	if err := store.Metrics.QueryRO().QueryRow(
+		"SELECT avg FROM sample_5m WHERE series_id = ? AND ts = ?;", sid, base.Unix(),
+	).Scan(&avg5m); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(avg5m-3.0) > 1e-9 {
+		t.Fatalf("first 5m bucket avg = %v, want 3", avg5m)
+	}
+}
+
 func TestRollup_DailyBoundaryRespectsLocation(t *testing.T) {
 	locations := []struct {
 		name string
