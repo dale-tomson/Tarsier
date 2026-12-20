@@ -120,6 +120,7 @@ func (a *lineAssembler) feed(chunk []byte, onLine func(line []byte) error) error
 			part := chunk[:idx]
 			chunk = chunk[idx+1:]
 
+			segmented := false
 			if len(a.buf)+len(part) > a.max {
 				// Line exceeds maximum cap: flush current buffer as a segment
 				rem := a.max - len(a.buf)
@@ -127,20 +128,22 @@ func (a *lineAssembler) feed(chunk []byte, onLine func(line []byte) error) error
 					a.buf = append(a.buf, part[:rem]...)
 					part = part[rem:]
 				}
-				if err := a.flush(onLine); err != nil {
+				if err := a.flush(onLine, false); err != nil {
 					return err
 				}
+				segmented = true
 				// If remaining part still exceeds max, flush chunks
 				for len(part) >= a.max {
 					if err := onLine(stripCR(part[:a.max])); err != nil {
 						return err
 					}
+					segmented = true
 					part = part[a.max:]
 				}
 			}
 
 			a.buf = append(a.buf, part...)
-			if err := a.flush(onLine); err != nil {
+			if err := a.flush(onLine, !segmented); err != nil {
 				return err
 			}
 		} else {
@@ -151,7 +154,7 @@ func (a *lineAssembler) feed(chunk []byte, onLine func(line []byte) error) error
 					a.buf = append(a.buf, chunk[:rem]...)
 					chunk = chunk[rem:]
 				}
-				if err := a.flush(onLine); err != nil {
+				if err := a.flush(onLine, false); err != nil {
 					return err
 				}
 				for len(chunk) >= a.max {
@@ -168,9 +171,12 @@ func (a *lineAssembler) feed(chunk []byte, onLine func(line []byte) error) error
 	return nil
 }
 
-func (a *lineAssembler) flush(onLine func(line []byte) error) error {
+func (a *lineAssembler) flush(onLine func(line []byte) error, emitEmpty bool) error {
 	if len(a.buf) == 0 {
-		return nil
+		if !emitEmpty {
+			return nil
+		}
+		return onLine([]byte{})
 	}
 	clean := stripCR(a.buf)
 	a.buf = a.buf[:0]
@@ -217,7 +223,7 @@ func DemuxStream(r io.Reader, isTTY bool, maxLineBytes int, emit func(stream mod
 		}
 		return stdoutAssembler.flush(func(line []byte) error {
 			return emit(model.StreamStdout, line)
-		})
+		}, false)
 	}
 
 	// Non-TTY multiplexed frames: 8-byte header per frame
@@ -288,10 +294,10 @@ func DemuxStream(r io.Reader, isTTY bool, maxLineBytes int, emit func(stream mod
 	// Flush any trailing line fragments
 	if err := stdoutAssembler.flush(func(line []byte) error {
 		return emit(model.StreamStdout, line)
-	}); err != nil {
+	}, false); err != nil {
 		return err
 	}
 	return stderrAssembler.flush(func(line []byte) error {
 		return emit(model.StreamStderr, line)
-	})
+	}, false)
 }
