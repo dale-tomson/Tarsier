@@ -15,6 +15,60 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
 
+func TestFileTailer_StartupErrorRecordedInStatus(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "missing.log")
+
+	mgr := NewFileTailerManager(FileTailerConfig{
+		Files:         []config.LogFileConfig{{Name: "app", Path: logPath}},
+		PollInterval:  20 * time.Millisecond,
+		FlushInterval: 50 * time.Millisecond,
+	})
+	mgr.Start(ctx)
+	defer mgr.Stop()
+
+	waitStatus := func(active bool, wantErr bool) FileTailerStatus {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			statuses := mgr.Statuses()
+			if len(statuses) == 1 {
+				st := statuses[0]
+				if st.Active == active && (st.LastError != "") == wantErr {
+					return st
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for active=%v hasErr=%v; statuses=%+v", active, wantErr, mgr.Statuses())
+		return FileTailerStatus{}
+	}
+
+	st := waitStatus(false, true)
+	if st.SourceName != "app" || st.Path != logPath || st.LastError == "" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	if err := os.WriteFile(logPath, []byte("2026-11-13T10:00:00Z hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st = waitStatus(true, false)
+	if st.LastError != "" || st.Offset == 0 {
+		// Offset should have advanced past the line; allow a brief extra poll if needed.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && st.Offset == 0 {
+			time.Sleep(10 * time.Millisecond)
+			statuses := mgr.Statuses()
+			if len(statuses) == 1 {
+				st = statuses[0]
+			}
+		}
+		if st.Offset == 0 {
+			t.Fatalf("expected non-zero offset after recovery: %+v", st)
+		}
+	}
+}
+
 func TestFileTailer_InodeRotationNoDuplicates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
