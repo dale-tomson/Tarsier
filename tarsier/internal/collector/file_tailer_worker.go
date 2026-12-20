@@ -125,7 +125,27 @@ func (m *FileTailerManager) initTailerFile(t *fileTailer) error {
 
 	t.offset = targetOffset
 	_, _ = f.Seek(t.offset, io.SeekStart)
+	m.captureHeadSample(t)
 	return nil
+}
+
+func readHeadSample(f *os.File) ([64]byte, int, error) {
+	var buf [64]byte
+	n, err := f.ReadAt(buf[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return buf, n, err
+	}
+	return buf, n, nil
+}
+
+func (m *FileTailerManager) captureHeadSample(t *fileTailer) {
+	if t.file == nil {
+		return
+	}
+	if head, n, err := readHeadSample(t.file); err == nil {
+		t.headSample = head
+		t.headSampleLen = n
+	}
 }
 
 // pollFile inspects file stat, detects rotation/truncation, and reads available bytes.
@@ -151,6 +171,7 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 		t.inode = diskInode
 		t.offset = 0
 		_, _ = f.Seek(0, io.SeekStart)
+		m.captureHeadSample(t)
 	}
 
 	// Case 1 — Inode Changed (e.g. logrotate rename + create)
@@ -170,12 +191,25 @@ func (m *FileTailerManager) pollFile(t *fileTailer) {
 		t.inode = diskInode
 		t.offset = 0
 		_, _ = f.Seek(0, io.SeekStart)
+		m.captureHeadSample(t)
 	}
 
-	// Case 2 — File Truncated (e.g. copytruncate or : > file.log)
-	if diskSize < t.offset {
-		t.offset = 0
-		_, _ = t.file.Seek(0, io.SeekStart)
+	// Case 2 — File Truncated (e.g. copytruncate or : > file.log), including regrowth past offset
+	if t.headSampleLen > 0 || diskSize > 0 {
+		if curHead, curLen, headErr := readHeadSample(t.file); headErr == nil {
+			prefixMismatch := curLen < t.headSampleLen ||
+				!bytes.Equal(curHead[:t.headSampleLen], t.headSample[:t.headSampleLen])
+			if diskSize < t.offset || prefixMismatch {
+				t.offset = 0
+				_, _ = t.file.Seek(0, io.SeekStart)
+				t.headSample = curHead
+				t.headSampleLen = curLen
+				t.dirty.Store(true)
+			} else if t.headSampleLen < 64 && curLen > t.headSampleLen {
+				t.headSample = curHead
+				t.headSampleLen = curLen
+			}
+		}
 	}
 
 	// Case 3 — Read new bytes

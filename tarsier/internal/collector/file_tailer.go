@@ -67,6 +67,9 @@ type fileTailer struct {
 	lastTS int64
 	dirty  atomic.Bool
 
+	headSample    [64]byte
+	headSampleLen int
+
 	statusMu     sync.Mutex
 	active       bool
 	lastErr      string
@@ -262,6 +265,14 @@ func (m *FileTailerManager) rescanFiles() {
 
 		isGlob := filepath.Base(entry.Path) != entry.Path && (containsGlobMeta(entry.Path))
 
+		if !isGlob && len(matches) == 0 && !containsGlobMeta(entry.Path) {
+			// Track missing literal paths so open errors surface in Statuses().
+			if len(discovered) < m.maxSources {
+				discovered[entry.Path] = entry.Name
+			}
+			continue
+		}
+
 		for _, p := range matches {
 			if len(discovered) >= m.maxSources {
 				break
@@ -335,4 +346,3 @@ func (m *FileTailerManager) startTailerLocked(path, sourceName string) {
 	m.tailers[path] = t
 	go m.runTailer(t)
 }
-
