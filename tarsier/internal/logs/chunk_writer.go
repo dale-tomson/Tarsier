@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -37,16 +39,16 @@ type ChunkWriterConfig struct {
 }
 
 type sourceBuffer struct {
-	sourceID    int64
-	date        string
-	rawBuf      []byte
-	recordCount uint32
-	minTS       int64
-	maxTS       int64
-	minLevel    model.Level
-	maxLevel    model.Level
-	streamMask  uint8
-	lastActive  time.Time
+	sourceID     int64
+	date         string
+	rawBuf       []byte
+	recordCount  uint32
+	minTS        int64
+	maxTS        int64
+	minLevel     model.Level
+	maxLevel     model.Level
+	streamMask   uint8
+	firstWriteAt time.Time
 }
 
 type cachedFile struct {
@@ -57,13 +59,14 @@ type cachedFile struct {
 // ChunkWriterManager manages per-source 64 KiB uncompressed block buffers, compresses them with zstd,
 // and appends them to /data/logs/<source_id>/<YYYY-MM-DD>.chunk files.
 type ChunkWriterManager struct {
-	mu        sync.Mutex
-	cfg       ChunkWriterConfig
-	buffers   map[int64]*sourceBuffer
-	openFiles map[string]*cachedFile
-	enc       *zstd.Encoder
-	rawPool   *sync.Pool
-	compPool  *sync.Pool
+	mu          sync.Mutex
+	cfg         ChunkWriterConfig
+	buffers     map[int64]*sourceBuffer
+	openFiles   map[string]*cachedFile
+	enc         *zstd.Encoder
+	rawPool     *sync.Pool
+	compPool    *sync.Pool
+	flushErrors atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -157,10 +160,18 @@ func (m *ChunkWriterManager) flushIdleBuffers() {
 
 	now := time.Now()
 	for _, buf := range m.buffers {
-		if buf.recordCount > 0 && now.Sub(buf.lastActive) >= m.cfg.FlushInterval {
-			_ = m.flushBufferLocked(buf)
+		if buf.recordCount > 0 && now.Sub(buf.firstWriteAt) >= m.cfg.FlushInterval {
+			if err := m.flushBufferLocked(buf); err != nil {
+				m.flushErrors.Add(1)
+				log.Printf("[logs] flush buffer failed for source %d date %s: %v", buf.sourceID, buf.date, err)
+			}
 		}
 	}
+}
+
+// FlushErrors returns the number of failed idle-flush attempts.
+func (m *ChunkWriterManager) FlushErrors() uint64 {
+	return m.flushErrors.Load()
 }
 
 // Write routes a parsed LogEntry to the active source buffer, flushing when size, date rollover,
@@ -219,16 +230,16 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 		}
 
 		buf = &sourceBuffer{
-			sourceID:    sourceID,
-			date:        entryDate,
-			rawBuf:      rawBuf,
-			recordCount: 0,
-			minTS:       entryTS,
-			maxTS:       entryTS,
-			minLevel:    entry.Level,
-			maxLevel:    entry.Level,
-			streamMask:  1 << uint8(entry.Stream),
-			lastActive:  time.Now(),
+			sourceID:     sourceID,
+			date:         entryDate,
+			rawBuf:       rawBuf,
+			recordCount:  0,
+			minTS:        entryTS,
+			maxTS:        entryTS,
+			minLevel:     entry.Level,
+			maxLevel:     entry.Level,
+			streamMask:   1 << uint8(entry.Stream),
+			firstWriteAt: time.Now(),
 		}
 		m.buffers[sourceID] = buf
 	} else {
@@ -251,7 +262,6 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 	// 4. Encode record into buffer
 	buf.rawBuf = EncodeRecord(buf.rawBuf, entry)
 	buf.recordCount++
-	buf.lastActive = time.Now()
 
 	return nil
 }
