@@ -27,6 +27,104 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+func TestRollup_DailyBoundaryRespectsLocation(t *testing.T) {
+	locations := []struct {
+		name string
+		loc  *time.Location
+		day  time.Time
+	}{
+		{name: "UTC", loc: time.UTC, day: time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)},
+		{name: "FixedUTC+5", loc: time.FixedZone("UTC+5", 5*3600), day: time.Date(2026, 11, 13, 0, 0, 0, 0, time.FixedZone("UTC+5", 5*3600))},
+		{name: "America/New_York_DST", loc: mustLocation(t, "America/New_York"), day: time.Date(2026, 11, 1, 0, 0, 0, 0, mustLocation(t, "America/New_York"))},
+	}
+
+	for _, tc := range locations {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := db.Open(ctx, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+			sid, err := reg.GetOrCreate(ctx, "host", "cpu_pct")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nextDay := time.Date(tc.day.Year(), tc.day.Month(), tc.day.Day()+1, 0, 0, 0, 0, tc.loc).Unix()
+			err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(txCtx,
+					"INSERT INTO sample_5m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+					sid, tc.day.Unix()+60, 10.0, 10.0, 10.0, 1,
+					sid, nextDay-60, 20.0, 20.0, 20.0, 1,
+					sid, nextDay+60, 100.0, 100.0, 100.0, 1,
+				); err != nil {
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			clock := &testClock{t: time.Unix(nextDay+3600, 0).In(tc.loc)}
+			engine := metrics.NewRollupEngine(store.Metrics, clock)
+			engine.SetLocation(tc.loc)
+			if err := engine.RunOnce(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var dayTS int64
+			var avg, count float64
+			if err := store.Metrics.QueryRO().QueryRow(
+				"SELECT ts, avg, count FROM sample_1d WHERE series_id = ? AND ts < ?;", sid, nextDay,
+			).Scan(&dayTS, &avg, &count); err != nil {
+				t.Fatal(err)
+			}
+			if dayTS != tc.day.Unix() {
+				t.Fatalf("day ts = %d, want local midnight %d", dayTS, tc.day.Unix())
+			}
+			if math.Abs(avg-15.0) > 1e-9 || count != 2 {
+				t.Fatalf("avg=%v count=%v, want 15 and 2", avg, count)
+			}
+
+			// Today summary must start at local midnight, ignoring the previous local day.
+			summaryDay := tc.day.Add(12 * time.Hour)
+			err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(txCtx,
+					"INSERT INTO sample_1m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+					sid, tc.day.Unix()+3600, 42.0, 42.0, 42.0, 1,
+					sid, tc.day.Unix()-3600, 99.0, 99.0, 99.0, 1,
+				)
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			summaryEngine := metrics.NewRollupEngine(store.Metrics, &testClock{t: summaryDay})
+			summaryEngine.SetLocation(tc.loc)
+			stats, err := summaryEngine.QueryTodaySummary(ctx, "host")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stats) != 1 || stats[0].DayTS != tc.day.Unix() || math.Abs(stats[0].Avg-42.0) > 1e-9 {
+				t.Fatalf("summary = %+v, want DayTS=%d Avg=42", stats, tc.day.Unix())
+			}
+		})
+	}
+}
+
+func mustLocation(t *testing.T, name string) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
+}
+
 func TestRollup_WeightedAveragesAcrossSparseBuckets(t *testing.T) {
 	ctx := context.Background()
 	store, err := db.Open(ctx, t.TempDir())
