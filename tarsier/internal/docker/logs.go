@@ -302,10 +302,6 @@ func (m *DockerLogManager) runFollower(f *containerFollower) {
 
 // processLine parses timestamps, extracts Docker headers, detects level, and emits model.LogEntry.
 func (m *DockerLogManager) processLine(f *containerFollower, stream model.Stream, rawLine []byte) {
-	if len(rawLine) == 0 {
-		return
-	}
-
 	var dockerTS int64
 	appLine := rawLine
 
