@@ -459,9 +459,12 @@ func (s *Server) queryContainerDetail(ctx context.Context, name string, days int
 
 	// Daily history from sample_1d in metrics.db
 	if s.metricsDB != nil {
-		minTS := nowUnix - int64(days*86400)
+		loc := s.serverLocation()
+		now := s.clock.Now().In(loc)
+		y, mo, d := now.Date()
+		minTS := time.Date(y, mo, d-days, 0, 0, 0, 0, loc).Unix()
 		histRows, err := s.metricsDB.RO.QueryContext(ctx, `
-			SELECT (m.ts / 86400) * 86400 AS day_ts, s.metric, m.avg, m.max
+			SELECT m.ts AS day_ts, s.metric, m.avg, m.max
 			FROM sample_1d m
 			JOIN series s ON m.series_id = s.id
 			WHERE s.entity = ? AND m.ts >= ?
@@ -482,7 +485,7 @@ func (s *Server) queryContainerDetail(ctx context.Context, name string, days int
 					entry, exists := dayMap[dayTS]
 					if !exists {
 						entry = &ContainerDailyHistory{
-							Date: time.Unix(dayTS, 0).UTC().Format("2006-01-02"),
+							Date: time.Unix(dayTS, 0).In(loc).Format("2006-01-02"),
 						}
 						dayMap[dayTS] = entry
 						dayOrder = append(dayOrder, dayTS)

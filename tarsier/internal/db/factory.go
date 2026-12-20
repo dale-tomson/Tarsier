@@ -169,6 +169,12 @@ func openHandle(ctx context.Context, dbPath string, name string, cacheSizeKiB in
 		_ = rw.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if name == "metrics" {
+		if err := migrateMetrics(ctx, rw); err != nil {
+			_ = rw.Close()
+			return nil, fmt.Errorf("migrate metrics columns: %w", err)
+		}
+	}
 
 	// Open read-only pool
 	roDSN := buildDSN(dbPath, true, cacheSizeKiB)

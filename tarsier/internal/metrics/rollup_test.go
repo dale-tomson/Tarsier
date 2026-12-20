@@ -27,6 +27,238 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+func TestRollup_BoundedCatchUpBatches(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+	sid, err := reg.GetOrCreate(ctx, "host", "cpu_pct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(txCtx, "INSERT INTO sample_raw (series_id, ts, v) VALUES (?, ?, ?);")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for m := 0; m < 150; m++ {
+			if _, err := stmt.ExecContext(txCtx, sid, base.Unix()+int64(m*60), float64(m+1)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clock := &testClock{t: base.Add(151 * time.Minute)}
+	engine := metrics.NewRollupEngine(store.Metrics, clock)
+	if err := engine.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var rows1m, rows5m int
+	if err := store.Metrics.QueryRO().QueryRow("SELECT COUNT(*) FROM sample_1m WHERE series_id = ?;", sid).Scan(&rows1m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Metrics.QueryRO().QueryRow("SELECT COUNT(*) FROM sample_5m WHERE series_id = ?;", sid).Scan(&rows5m); err != nil {
+		t.Fatal(err)
+	}
+	if rows1m != 150 || rows5m != 30 {
+		t.Fatalf("rows 1m=%d 5m=%d, want 150 and 30", rows1m, rows5m)
+	}
+
+	var avg5m float64
+	if err := store.Metrics.QueryRO().QueryRow(
+		"SELECT avg FROM sample_5m WHERE series_id = ? AND ts = ?;", sid, base.Unix(),
+	).Scan(&avg5m); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(avg5m-3.0) > 1e-9 {
+		t.Fatalf("first 5m bucket avg = %v, want 3", avg5m)
+	}
+}
+
+func TestRollup_DailyBoundaryRespectsLocation(t *testing.T) {
+	locations := []struct {
+		name string
+		loc  *time.Location
+		day  time.Time
+	}{
+		{name: "UTC", loc: time.UTC, day: time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)},
+		{name: "FixedUTC+5", loc: time.FixedZone("UTC+5", 5*3600), day: time.Date(2026, 11, 13, 0, 0, 0, 0, time.FixedZone("UTC+5", 5*3600))},
+		{name: "America/New_York_DST", loc: mustLocation(t, "America/New_York"), day: time.Date(2026, 11, 1, 0, 0, 0, 0, mustLocation(t, "America/New_York"))},
+	}
+
+	for _, tc := range locations {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := db.Open(ctx, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+			sid, err := reg.GetOrCreate(ctx, "host", "cpu_pct")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nextDay := time.Date(tc.day.Year(), tc.day.Month(), tc.day.Day()+1, 0, 0, 0, 0, tc.loc).Unix()
+			err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(txCtx,
+					"INSERT INTO sample_5m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+					sid, tc.day.Unix()+60, 10.0, 10.0, 10.0, 1,
+					sid, nextDay-60, 20.0, 20.0, 20.0, 1,
+					sid, nextDay+60, 100.0, 100.0, 100.0, 1,
+				); err != nil {
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			clock := &testClock{t: time.Unix(nextDay+3600, 0).In(tc.loc)}
+			engine := metrics.NewRollupEngine(store.Metrics, clock)
+			engine.SetLocation(tc.loc)
+			if err := engine.RunOnce(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var dayTS int64
+			var avg, count float64
+			if err := store.Metrics.QueryRO().QueryRow(
+				"SELECT ts, avg, count FROM sample_1d WHERE series_id = ? AND ts < ?;", sid, nextDay,
+			).Scan(&dayTS, &avg, &count); err != nil {
+				t.Fatal(err)
+			}
+			if dayTS != tc.day.Unix() {
+				t.Fatalf("day ts = %d, want local midnight %d", dayTS, tc.day.Unix())
+			}
+			if math.Abs(avg-15.0) > 1e-9 || count != 2 {
+				t.Fatalf("avg=%v count=%v, want 15 and 2", avg, count)
+			}
+
+			// Today summary must start at local midnight, ignoring the previous local day.
+			summaryDay := tc.day.Add(12 * time.Hour)
+			err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(txCtx,
+					"INSERT INTO sample_1m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+					sid, tc.day.Unix()+3600, 42.0, 42.0, 42.0, 1,
+					sid, tc.day.Unix()-3600, 99.0, 99.0, 99.0, 1,
+				)
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			summaryEngine := metrics.NewRollupEngine(store.Metrics, &testClock{t: summaryDay})
+			summaryEngine.SetLocation(tc.loc)
+			stats, err := summaryEngine.QueryTodaySummary(ctx, "host")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stats) != 1 || stats[0].DayTS != tc.day.Unix() || math.Abs(stats[0].Avg-42.0) > 1e-9 {
+				t.Fatalf("summary = %+v, want DayTS=%d Avg=42", stats, tc.day.Unix())
+			}
+		})
+	}
+}
+
+func mustLocation(t *testing.T, name string) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
+}
+
+func TestRollup_WeightedAveragesAcrossSparseBuckets(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	clock := &testClock{t: base.Add(24*time.Hour + 30*time.Minute)}
+	reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+	sid, err := reg.GetOrCreate(ctx, "host", "cpu_pct")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5m bucket: minute 0 avg=10 count=6, minute 1 avg=80 count=1 -> (60+80)/7 = 20.
+	// 1d bucket: two 5m buckets with unequal counts in same UTC day.
+	err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(txCtx,
+			"INSERT INTO sample_1m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+			sid, base.Unix(), 10.0, 10.0, 10.0, 6,
+			sid, base.Unix()+60, 80.0, 80.0, 80.0, 1,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(txCtx,
+			"INSERT INTO sample_5m (series_id, ts, avg, min, max, count) VALUES (?, ?, ?, ?, ?, ?),(?, ?, ?, ?, ?, ?);",
+			sid, base.Unix(), 20.0, 10.0, 80.0, 7,
+			sid, base.Unix()+300, 50.0, 50.0, 50.0, 1,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	engine := metrics.NewRollupEngine(store.Metrics, clock)
+	if err := engine.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var avg5m, count5m float64
+	if err := store.Metrics.QueryRO().QueryRow(
+		"SELECT avg, count FROM sample_5m WHERE series_id = ? AND ts = ?;", sid, base.Unix(),
+	).Scan(&avg5m, &count5m); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(avg5m-20.0) > 1e-9 || count5m != 7 {
+		t.Fatalf("5m weighted avg=%v count=%v, want 20 and 7", avg5m, count5m)
+	}
+
+	var avg1d, count1d float64
+	if err := store.Metrics.QueryRO().QueryRow(
+		"SELECT avg, count FROM sample_1d WHERE series_id = ?;", sid,
+	).Scan(&avg1d, &count1d); err != nil {
+		t.Fatal(err)
+	}
+	wantDay := (20.0*7 + 50.0*1) / 8
+	if math.Abs(avg1d-wantDay) > 1e-9 || count1d != 8 {
+		t.Fatalf("1d weighted avg=%v count=%v, want %v and 8", avg1d, count1d, wantDay)
+	}
+
+	todayEngine := metrics.NewRollupEngine(store.Metrics, &testClock{t: base.Add(30 * time.Minute)})
+	stats, err := todayEngine.QueryTodaySummary(ctx, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 1 || math.Abs(stats[0].Avg-20.0) > 1e-9 {
+		t.Fatalf("summary = %+v, want weighted avg 20", stats)
+	}
+}
+
 func TestRollup_1mAnd5mAggregation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -332,11 +564,11 @@ func TestRollup_QueryTodaySummary(t *testing.T) {
 		// Overall: avg = (10+30)/2 = 20.0, min = 5.0, peak = 60.0
 		t1 := today.Unix() + 3600
 		t2 := today.Unix() + 7200
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", hostCPU, t1, 10.0, 5.0, 20.0)
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", hostCPU, t2, 30.0, 15.0, 60.0)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostCPU, t1, 10.0, 5.0, 20.0)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", hostCPU, t2, 30.0, 15.0, 60.0)
 
 		// web CPU: 1 bucket: (avg=15, min=10, max=25)
-		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m VALUES (?, ?, ?, ?, ?);", webCPU, t1, 15.0, 10.0, 25.0)
+		_, _ = tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, ?, ?, ?);", webCPU, t1, 15.0, 10.0, 25.0)
 		return nil
 	})
 

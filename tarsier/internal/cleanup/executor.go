@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,11 @@ type PruneStats struct {
 	Duration    time.Duration
 }
 
+// LogFileReleaser closes cached open file handles for a source/date before deletion.
+type LogFileReleaser interface {
+	ReleaseFile(sourceID int64, date string) error
+}
+
 // RetentionExecutor manages O(1) filesystem unlinks and non-blocking chunked SQLite pruning.
 type RetentionExecutor struct {
 	dataDir    string
@@ -35,6 +41,7 @@ type RetentionExecutor struct {
 	batchSize  int
 	batchPause time.Duration
 	sleeper    func(context.Context, time.Duration) error
+	releasers  []LogFileReleaser
 }
 
 // NewRetentionExecutor creates an initialized RetentionExecutor.
@@ -69,6 +76,24 @@ func NewRetentionExecutor(dataDir string, metricsDB, configDB *db.Handle, batchS
 func (e *RetentionExecutor) SetSleeper(sleeper func(context.Context, time.Duration) error) {
 	if sleeper != nil {
 		e.sleeper = sleeper
+	}
+}
+
+// SetLogFileReleasers registers managers that cache open log file handles.
+func (e *RetentionExecutor) SetLogFileReleasers(releasers ...LogFileReleaser) {
+	e.releasers = e.releasers[:0]
+	for _, r := range releasers {
+		if r != nil {
+			e.releasers = append(e.releasers, r)
+		}
+	}
+}
+
+func (e *RetentionExecutor) releaseHandles(sourceID int64, date string) {
+	for _, r := range e.releasers {
+		if err := r.ReleaseFile(sourceID, date); err != nil {
+			log.Printf("[cleanup] failed to release handles for source %d date %s: %v", sourceID, date, err)
+		}
 	}
 }
 
@@ -140,15 +165,29 @@ func (e *RetentionExecutor) DeleteExpiredChunks(chunks []ExpiredChunkFile) (int6
 			idxBytes = info.Size()
 		}
 
-		if lines, err := countIdxLines(chunk.IdxPath, buf); err == nil {
-			totalLines += lines
+		lines, linesErr := countIdxLines(chunk.IdxPath, buf)
+		if linesErr != nil {
+			log.Printf("[cleanup] failed to count idx lines %s: %v", chunk.IdxPath, linesErr)
+			lines = 0
 		}
 
-		// Remove chunk and idx files
-		_ = os.Remove(chunk.ChunkPath)
-		_ = os.Remove(chunk.IdxPath)
+		// Release cached handles before unlinking so writers do not keep orphaned inodes open.
+		e.releaseHandles(chunk.SourceID, chunk.Date)
 
-		bytesReclaimed += (chunkBytes + idxBytes)
+		// Remove chunk and idx files, counting only bytes actually deleted.
+		chunkDeleted, err := removeFileChecked(chunk.ChunkPath)
+		if err != nil {
+			log.Printf("[cleanup] failed to remove chunk %s: %v", chunk.ChunkPath, err)
+		} else if chunkDeleted {
+			bytesReclaimed += chunkBytes
+		}
+		idxDeleted, err := removeFileChecked(chunk.IdxPath)
+		if err != nil {
+			log.Printf("[cleanup] failed to remove idx %s: %v", chunk.IdxPath, err)
+		} else if idxDeleted {
+			bytesReclaimed += idxBytes
+			totalLines += lines
+		}
 
 		// Clean up parent source directory if empty
 		sourceDir := filepath.Dir(chunk.ChunkPath)
@@ -161,11 +200,24 @@ func (e *RetentionExecutor) DeleteExpiredChunks(chunks []ExpiredChunkFile) (int6
 }
 
 type dayPair struct {
-	sourceID  int64
-	date      string
-	chunkPath string
-	idxPath   string
-	bytes     int64
+	sourceID   int64
+	date       string
+	chunkPath  string
+	idxPath    string
+	chunkBytes int64
+	idxBytes   int64
+}
+
+// removeFileChecked removes path and reports whether this call actually deleted it.
+func removeFileChecked(path string) (bool, error) {
+	err := os.Remove(path)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
 }
 
 // EnforceLogsSizeCap evicts oldest closed chunks until total log storage drops below 90% of logsMaxSize.
@@ -223,11 +275,12 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 			totalBytes += pairBytes
 
 			pairs = append(pairs, dayPair{
-				sourceID:  sourceID,
-				date:      date,
-				chunkPath: chunkPath,
-				idxPath:   idxPath,
-				bytes:     pairBytes,
+				sourceID:   sourceID,
+				date:       date,
+				chunkPath:  chunkPath,
+				idxPath:    idxPath,
+				chunkBytes: chunkBytes,
+				idxBytes:   idxBytes,
 			})
 		}
 	}
@@ -267,16 +320,32 @@ func (e *RetentionExecutor) EnforceLogsSizeCap(logsMaxSize int64, todayUTC strin
 			break
 		}
 
-		if lines, err := countIdxLines(p.idxPath, buf); err == nil {
-			deletedLines += lines
+		lines, linesErr := countIdxLines(p.idxPath, buf)
+		if linesErr != nil {
+			log.Printf("[cleanup] failed to count idx lines %s: %v", p.idxPath, linesErr)
+			lines = 0
 		}
 
-		_ = os.Remove(p.chunkPath)
-		_ = os.Remove(p.idxPath)
+		e.releaseHandles(p.sourceID, p.date)
 
-		totalBytes -= p.bytes
-		reclaimedBytes += p.bytes
-		deletedFiles++
+		chunkDeleted, err := removeFileChecked(p.chunkPath)
+		if err != nil {
+			log.Printf("[cleanup] failed to remove chunk %s: %v", p.chunkPath, err)
+		} else if chunkDeleted {
+			totalBytes -= p.chunkBytes
+			reclaimedBytes += p.chunkBytes
+		}
+		idxDeleted, err := removeFileChecked(p.idxPath)
+		if err != nil {
+			log.Printf("[cleanup] failed to remove idx %s: %v", p.idxPath, err)
+		} else if idxDeleted {
+			totalBytes -= p.idxBytes
+			reclaimedBytes += p.idxBytes
+			deletedLines += lines
+		}
+		if chunkDeleted || idxDeleted {
+			deletedFiles++
+		}
 
 		sourceDir := filepath.Dir(p.chunkPath)
 		if remEntries, err := os.ReadDir(sourceDir); err == nil && len(remEntries) == 0 {

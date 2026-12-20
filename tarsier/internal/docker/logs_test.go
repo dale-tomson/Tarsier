@@ -23,6 +23,64 @@ func makeFrame(streamType byte, payload []byte) []byte {
 	return append(header[:], payload...)
 }
 
+func TestDemuxStream_PreservesBlankLines(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		isTTY     bool
+		wantLines []string
+	}{
+		{name: "tty_blank", input: "line1\n\nline2\n", isTTY: true, wantLines: []string{"line1", "", "line2"}},
+		{name: "framed_blank", input: "line1\n\nline2\n", isTTY: false, wantLines: []string{"line1", "", "line2"}},
+		{name: "tty_crlf", input: "a\r\n\r\nb\r\n", isTTY: true, wantLines: []string{"a", "", "b"}},
+		{name: "framed_crlf", input: "a\r\n\r\nb\r\n", isTTY: false, wantLines: []string{"a", "", "b"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var r *bytes.Reader
+			if tc.isTTY {
+				r = bytes.NewReader([]byte(tc.input))
+			} else {
+				r = bytes.NewReader(makeFrame(1, []byte(tc.input)))
+			}
+			var got []string
+			err := DemuxStream(r, tc.isTTY, DefaultMaxLineBytes, func(stream model.Stream, line []byte) error {
+				got = append(got, string(line))
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(tc.wantLines) {
+				t.Fatalf("got %q, want %q", got, tc.wantLines)
+			}
+			for i := range got {
+				if got[i] != tc.wantLines[i] {
+					t.Fatalf("line %d = %q, want %q", i, got[i], tc.wantLines[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDockerLogManager_ProcessLine_BlankLine(t *testing.T) {
+	ch := make(chan model.LogEntry, 4)
+	mgr := &DockerLogManager{sink: model.LogChanSink(ch)}
+	follower := &containerFollower{
+		sourceID: 1,
+		detector: logs.NewSourceDetector(time.UTC, 4096),
+	}
+	mgr.processLine(follower, model.StreamStdout, []byte{})
+	select {
+	case entry := <-ch:
+		if len(entry.Message) != 0 {
+			t.Fatalf("expected empty message, got %q", entry.Message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected blank line entry")
+	}
+}
+
 func TestDockerLogFollower_NonTTYMultiplexedFrames(t *testing.T) {
 	// Prepare frames:
 	// Frame 1: stdout, contains 2 full lines (one with inner JSON timestamp, one plain)

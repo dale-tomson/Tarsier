@@ -442,6 +442,15 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (s *Server) serverLocation() *time.Location {
+	if s.cfg != nil && s.cfg.Server.Timezone != "" {
+		if loc, err := time.LoadLocation(s.cfg.Server.Timezone); err == nil {
+			return loc
+		}
+	}
+	return time.UTC
+}
+
 func (s *Server) queryDailyHistory(ctx context.Context, entity string, days int, includeToday bool) (*DailyHistoryResponse, error) {
 	resp := &DailyHistoryResponse{
 		Entity:  entity,
@@ -449,9 +458,11 @@ func (s *Server) queryDailyHistory(ctx context.Context, entity string, days int,
 		History: make([]DailyHistoryEntry, 0),
 	}
 
-	now := s.clock.Now().UTC()
-	todayMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix()
-	sinceTS := todayMidnight - int64(days*86400)
+	loc := s.serverLocation()
+	now := s.clock.Now().In(loc)
+	y, m, d := now.Date()
+	todayMidnight := time.Date(y, m, d, 0, 0, 0, 0, loc).Unix()
+	sinceTS := time.Date(y, m, d-days, 0, 0, 0, 0, loc).Unix()
 
 	// Prepend today's live stat if requested
 	if includeToday && s.rollup != nil {
@@ -478,7 +489,7 @@ func (s *Server) queryDailyHistory(ctx context.Context, entity string, days int,
 	}
 
 	query := `SELECT
-    (d.ts / 86400) * 86400 AS day_ts,
+    d.ts AS day_ts,
     s.metric,
     d.avg,
     d.max
@@ -507,7 +518,7 @@ ORDER BY d.ts DESC;`
 		entry, exists := dayMap[dayTS]
 		if !exists {
 			entry = &DailyHistoryEntry{
-				Date: time.Unix(dayTS, 0).UTC().Format("2006-01-02"),
+				Date: time.Unix(dayTS, 0).In(loc).Format("2006-01-02"),
 			}
 			dayMap[dayTS] = entry
 			dayOrder = append(dayOrder, dayTS)

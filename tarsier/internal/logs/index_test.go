@@ -345,6 +345,39 @@ func TestIndexManager_CrashRecoveryAndTornTail(t *testing.T) {
 	}
 }
 
+func TestIndexManager_ReleaseFile(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewIndexManager(dir)
+	defer mgr.Close()
+
+	meta := BlockMeta{
+		SourceID:   5,
+		Date:       "2026-11-15",
+		MinTS:      1,
+		MaxTS:      2,
+		RecordCount: 1,
+	}
+	if err := mgr.AppendBlock(meta); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(dir, "5", "2026-11-15.idx")
+	if err := mgr.ReleaseFile(5, "2026-11-15"); err != nil {
+		t.Fatal(err)
+	}
+	if len(mgr.openFiles) != 0 {
+		t.Fatalf("expected idx handle released")
+	}
+	if err := os.Remove(idxPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AppendBlock(meta); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(idxPath); err != nil || info.Size() != IndexRecordSize {
+		t.Fatalf("expected fresh idx file: %v", err)
+	}
+}
+
 func BenchmarkIndexReader_Search5000Blocks(b *testing.B) {
 	tmpDir := b.TempDir()
 	sourceID := int64(999)
