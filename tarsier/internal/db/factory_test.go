@@ -12,6 +12,55 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/db"
 )
 
+func TestStore_MetricsCountColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"sample_1m", "sample_5m", "sample_1d"} {
+		assertColumnExists(t, store.Metrics.RO, table, "count")
+	}
+	// Simulate an older schema missing the count column.
+	if err := store.Metrics.ExecRawWrite(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "ALTER TABLE sample_1m DROP COLUMN count;")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := db.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	assertColumnExists(t, reopened.Metrics.RO, "sample_1m", "count")
+}
+
+func assertColumnExists(t *testing.T, ro *sql.DB, table, column string) {
+	t.Helper()
+	rows, err := ro.Query("PRAGMA table_info(" + table + ");")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		if name == column {
+			return
+		}
+	}
+	t.Fatalf("table %s missing column %s", table, column)
+}
+
 func TestStore_OpenAndIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

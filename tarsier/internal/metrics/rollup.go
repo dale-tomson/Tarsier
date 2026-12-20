@@ -125,13 +125,14 @@ func (r *RollupEngine) rollup1m(ctx context.Context, nowUnix int64) error {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_1m (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_1m (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
     (ts / 60) * 60 AS bucket_ts,
     AVG(v)         AS avg,
     MIN(v)         AS min,
-    MAX(v)         AS max
+    MAX(v)         AS max,
+    COUNT(v)       AS count
 FROM sample_raw
 WHERE ts >= ? AND ts < ?
 GROUP BY series_id, bucket_ts;`
@@ -174,16 +175,18 @@ func (r *RollupEngine) rollup5m(ctx context.Context, nowUnix int64) error {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_5m (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_5m (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
     (ts / 300) * 300 AS bucket_ts,
-    AVG(avg)         AS avg,
+    CAST(SUM(avg * count) AS REAL) / SUM(count) AS avg,
     MIN(min)         AS min,
-    MAX(max)         AS max
+    MAX(max)         AS max,
+    SUM(count)       AS count
 FROM sample_1m
 WHERE ts >= ? AND ts < ?
-GROUP BY series_id, bucket_ts;`
+GROUP BY series_id, bucket_ts
+HAVING SUM(count) > 0;`
 
 	err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
 		_, execErr := tx.ExecContext(txCtx, query, startBucket, endBucket)
@@ -223,16 +226,18 @@ func (r *RollupEngine) rollup1d(ctx context.Context, nowUnix int64) error {
 		return nil
 	}
 
-	query := `INSERT OR REPLACE INTO sample_1d (series_id, ts, avg, min, max)
+	query := `INSERT OR REPLACE INTO sample_1d (series_id, ts, avg, min, max, count)
 SELECT
     series_id,
     (ts / 86400) * 86400 AS day_ts,
-    AVG(avg)             AS avg,
+    CAST(SUM(avg * count) AS REAL) / SUM(count) AS avg,
     MIN(min)             AS min,
-    MAX(max)             AS max
+    MAX(max)             AS max,
+    SUM(count)           AS count
 FROM sample_5m
 WHERE ts >= ? AND ts < ?
-GROUP BY series_id, day_ts;`
+GROUP BY series_id, day_ts
+HAVING SUM(count) > 0;`
 
 	err := r.handle.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
 		_, execErr := tx.ExecContext(txCtx, query, startDay, endDay)
@@ -256,7 +261,7 @@ func (r *RollupEngine) QueryTodaySummary(ctx context.Context, entity string) ([]
     s.id,
     s.entity,
     s.metric,
-    AVG(m.avg) AS avg,
+    CAST(SUM(m.avg * m.count) AS REAL) / SUM(m.count) AS avg,
     MIN(m.min) AS min,
     MAX(m.max) AS max
 FROM sample_1m m
@@ -268,7 +273,7 @@ WHERE m.ts >= ?`
 		query1m += " AND s.entity = ?"
 		args = append(args, entity)
 	}
-	query1m += " GROUP BY s.id, s.entity, s.metric;"
+	query1m += " GROUP BY s.id, s.entity, s.metric HAVING SUM(m.count) > 0;"
 
 	rows, err := r.handle.RO.QueryContext(ctx, query1m, args...)
 	if err != nil {

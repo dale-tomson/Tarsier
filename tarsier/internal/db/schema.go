@@ -161,6 +161,7 @@ var MetricsSchemaDDL = []string{
 		avg REAL NOT NULL,
 		min REAL NOT NULL,
 		max REAL NOT NULL,
+		count INTEGER NOT NULL DEFAULT 1,
 		PRIMARY KEY(series_id, ts)
 	) WITHOUT ROWID;`,
 
@@ -170,6 +171,7 @@ var MetricsSchemaDDL = []string{
 		avg REAL NOT NULL,
 		min REAL NOT NULL,
 		max REAL NOT NULL,
+		count INTEGER NOT NULL DEFAULT 1,
 		PRIMARY KEY(series_id, ts)
 	) WITHOUT ROWID;`,
 
@@ -179,6 +181,7 @@ var MetricsSchemaDDL = []string{
 		avg REAL NOT NULL,
 		min REAL NOT NULL,
 		max REAL NOT NULL,
+		count INTEGER NOT NULL DEFAULT 1,
 		PRIMARY KEY(series_id, ts)
 	) WITHOUT ROWID;`,
 }
@@ -191,4 +194,42 @@ func migrate(ctx context.Context, db *sql.DB, statements []string) error {
 		}
 	}
 	return nil
+}
+
+// migrateMetrics ensures additive columns exist on existing metrics.db schemas.
+func migrateMetrics(ctx context.Context, db *sql.DB) error {
+	for _, table := range []string{"sample_1m", "sample_5m", "sample_1d"} {
+		hasCount, err := tableHasColumn(ctx, db, table, "count")
+		if err != nil {
+			return err
+		}
+		if !hasCount {
+			if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN count INTEGER NOT NULL DEFAULT 1;", table)); err != nil {
+				return fmt.Errorf("add count column to %s: %w", table, err)
+			}
+		}
+	}
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return false, fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+
+	var cid int
+	var name, typ string
+	var notNull, pk int
+	var dflt sql.NullString
+	for rows.Next() {
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("scan pragma table_info(%s): %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
