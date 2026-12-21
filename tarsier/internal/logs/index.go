@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -76,10 +78,11 @@ type cachedIndexFile struct {
 
 // IndexManager manages append-only .idx companion files with bounded open handles.
 type IndexManager struct {
-	mu        sync.Mutex
-	baseDir   string
-	openFiles map[string]*cachedIndexFile
-	maxOpen   int
+	mu           sync.Mutex
+	baseDir      string
+	openFiles    map[string]*cachedIndexFile
+	maxOpen      int
+	appendErrors atomic.Uint64
 }
 
 // NewIndexManager creates a new IndexManager for baseDir.
@@ -104,6 +107,7 @@ func (m *IndexManager) AppendBlock(meta BlockMeta) error {
 
 	f, err := m.getOrCreateFileLocked(idxPath, dir)
 	if err != nil {
+		m.appendErrors.Add(1)
 		return fmt.Errorf("open idx file %s: %w", idxPath, err)
 	}
 
@@ -111,10 +115,16 @@ func (m *IndexManager) AppendBlock(meta BlockMeta) error {
 	MarshalIndexRecord(&buf, meta)
 
 	if _, err := f.Write(buf[:]); err != nil {
+		m.appendErrors.Add(1)
 		return fmt.Errorf("write idx file %s: %w", idxPath, err)
 	}
 
 	return nil
+}
+
+// AppendErrors returns the number of failed AppendBlock calls.
+func (m *IndexManager) AppendErrors() uint64 {
+	return m.appendErrors.Load()
 }
 
 func (m *IndexManager) getOrCreateFileLocked(idxPath, dir string) (*os.File, error) {
@@ -436,10 +446,11 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 
 	// 3. Recover unindexed tail chunk blocks
 	if chunkSize > indexedChunkEnd {
-		chunkBytes, err := os.ReadFile(chunkPath)
+		fChunk, err := os.Open(chunkPath)
 		if err != nil {
-			return fmt.Errorf("read chunk file: %w", err)
+			return fmt.Errorf("open chunk file: %w", err)
 		}
+		defer fChunk.Close()
 
 		dec, err := zstd.NewReader(nil,
 			zstd.WithDecoderMaxWindow(1<<20),
@@ -461,13 +472,22 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 		}
 		defer fIdx.Close()
 
+		readBuf := make([]byte, MaxCompressedBlockLen)
 		currOffset := indexedChunkEnd
 		var validChunkEnd = indexedChunkEnd
 
-		for currOffset < int64(len(chunkBytes)) {
-			frameData := chunkBytes[currOffset:]
+		for currOffset < chunkSize {
+			toRead := chunkSize - currOffset
+			if toRead > int64(len(readBuf)) {
+				toRead = int64(len(readBuf))
+			}
+			n, rErr := fChunk.ReadAt(readBuf[:toRead], currOffset)
+			if n == 0 || (rErr != nil && !errors.Is(rErr, io.EOF)) {
+				break
+			}
+			frameData := readBuf[:n]
 			frameLen, fErr := zstdFrameSize(frameData)
-			if fErr != nil || currOffset+int64(frameLen) > int64(len(chunkBytes)) {
+			if fErr != nil || frameLen > n {
 				break
 			}
 
@@ -546,6 +566,48 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 	}
 
 	return nil
+}
+
+// RepairAll runs RepairIfNeeded for every .chunk file under the source directories in baseDir.
+// It returns the number of .chunk files checked and any joined errors.
+func RepairAll(baseDir string) (int, error) {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	checked := 0
+	var errs []error
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		srcDir := filepath.Join(baseDir, entry.Name())
+		files, err := os.ReadDir(srcDir)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read source dir %s: %w", srcDir, err))
+			continue
+		}
+		for _, file := range files {
+			if file.IsDir() || filepath.Ext(file.Name()) != ".chunk" {
+				continue
+			}
+			dateStr := file.Name()[:len(file.Name())-len(".chunk")]
+			if dateStr == "" {
+				continue
+			}
+			chunkPath := filepath.Join(srcDir, file.Name())
+			idxPath := filepath.Join(srcDir, dateStr+".idx")
+			if err := RepairIfNeeded(chunkPath, idxPath); err != nil {
+				errs = append(errs, fmt.Errorf("repair %s: %w", chunkPath, err))
+			}
+			checked++
+		}
+	}
+	return checked, errors.Join(errs...)
 }
 
 // zstdFrameSize calculates the exact compressed byte length of the leading Zstd frame in data.
