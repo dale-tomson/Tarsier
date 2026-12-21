@@ -604,3 +604,174 @@ func TestChunkWriter_OldTimestampUsesCurrentDayFile(t *testing.T) {
 		t.Fatalf("expected original timestamp preserved, got %+v", entries)
 	}
 }
+
+func TestChunkWriter_RetryBufferBounded(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir:          dir,
+		Now:              func() time.Time { return now },
+		BlockTargetBytes: 1024,
+		FlushInterval:    time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(context.Background())
+
+	blocker := filepath.Join(dir, "5")
+	if err := os.WriteFile(blocker, []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger repeated size-threshold flush failures while retaining entries under the cap.
+	const retained = 20
+	gotError := false
+	for i := 0; i < retained; i++ {
+		if err := mgr.Write(model.LogEntry{
+			Timestamp: now,
+			SourceID:  "5",
+			Message:   []byte(fmt.Sprintf("retry line %02d %s", i, string(make([]byte, 256)))),
+		}); err != nil {
+			gotError = true
+		}
+	}
+	if !gotError {
+		t.Fatal("expected at least one flush error")
+	}
+	if mgr.WriteErrors() == 0 {
+		t.Fatal("expected write errors to be counted")
+	}
+	if mgr.DroppedOnFlush() != 0 {
+		t.Fatalf("expected 0 dropped entries under retry cap, got %d", mgr.DroppedOnFlush())
+	}
+	if buf := mgr.buffers[5]; buf == nil || buf.recordCount != retained {
+		t.Fatalf("expected %d retained records, got %+v", retained, buf)
+	}
+
+	// Remove the blocker and flush; all retained entries must become readable.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Flush(); err != nil {
+		t.Fatalf("Flush retained buffer: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "5", "2026-12-21.chunk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	block, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := DecodeBlock(block, "5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != retained {
+		t.Fatalf("expected %d readable records, got %d", retained, len(entries))
+	}
+
+	// Re-block the source path and push beyond the retry cap.
+	if err := mgr.ReleaseFile(5, "2026-12-21"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 16*1024)
+	for i := 0; i < 40; i++ {
+		_ = mgr.Write(model.LogEntry{
+			Timestamp: now,
+			SourceID:  "5",
+			Message:   big,
+		})
+	}
+	if mgr.DroppedOnFlush() == 0 {
+		t.Fatal("expected entries over retry cap to be dropped")
+	}
+	_ = os.Remove(blocker)
+}
+
+func TestChunkWriter_DateRolloverFlushFailureDropsIncomingEntry(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC)
+	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir:       dir,
+		Now:           func() time.Time { return now },
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = os.Remove(filepath.Join(dir, "7"))
+		_ = mgr.Close(context.Background())
+	}()
+
+	blocker := filepath.Join(dir, "7")
+	if err := os.WriteFile(blocker, []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Write(model.LogEntry{
+		Timestamp: now,
+		SourceID:  "7",
+		Message:   []byte("day one"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now = time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC)
+	if err := mgr.Write(model.LogEntry{
+		Timestamp: now,
+		SourceID:  "7",
+		Message:   []byte("day two"),
+	}); err == nil {
+		t.Fatal("expected date rollover flush error")
+	}
+	if mgr.WriteErrors() != 1 || mgr.DroppedOnFlush() != 1 {
+		t.Fatalf("writeErrors=%d dropped=%d, want 1/1", mgr.WriteErrors(), mgr.DroppedOnFlush())
+	}
+	buf := mgr.buffers[7]
+	if buf == nil || buf.recordCount != 1 || buf.date != "2026-12-21" {
+		t.Fatalf("expected old-day buffer retained with the original entry, got %+v", buf)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "7", "2026-12-21.chunk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	block, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := DecodeBlock(block, "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || string(entries[0].Message) != "day one" {
+		t.Fatalf("expected only day-one entry in old file, got %+v", entries)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "7", "2026-12-22.chunk")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected day-two file: %v", err)
+	}
+}

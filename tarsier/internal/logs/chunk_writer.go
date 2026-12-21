@@ -26,6 +26,11 @@ const (
 
 	// DefaultMaxOpenFiles is the maximum number of concurrent open chunk file handles.
 	DefaultMaxOpenFiles = 64
+
+	// DefaultMaxRetryBufferBytes bounds the per-source buffer retained after a failed flush.
+	// Coupled to D6 caps: stays under MaxUncompressedBlockLen (2 MiB) so worst-case zstd output
+	// remains under MaxCompressedBlockLen (1 MiB).
+	DefaultMaxRetryBufferBytes = 512 * 1024
 )
 
 // ChunkWriterConfig configures the ChunkWriterManager.
@@ -60,14 +65,16 @@ type cachedFile struct {
 // ChunkWriterManager manages per-source 64 KiB uncompressed block buffers, compresses them with zstd,
 // and appends them to /data/logs/<source_id>/<YYYY-MM-DD>.chunk files.
 type ChunkWriterManager struct {
-	mu          sync.Mutex
-	cfg         ChunkWriterConfig
-	buffers     map[int64]*sourceBuffer
-	openFiles   map[string]*cachedFile
-	enc         *zstd.Encoder
-	rawPool     *sync.Pool
-	compPool    *sync.Pool
-	flushErrors atomic.Uint64
+	mu             sync.Mutex
+	cfg            ChunkWriterConfig
+	buffers        map[int64]*sourceBuffer
+	openFiles      map[string]*cachedFile
+	enc            *zstd.Encoder
+	rawPool        *sync.Pool
+	compPool       *sync.Pool
+	flushErrors    atomic.Uint64
+	writeErrors    atomic.Uint64
+	droppedOnFlush atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -181,6 +188,16 @@ func (m *ChunkWriterManager) FlushErrors() uint64 {
 	return m.flushErrors.Load()
 }
 
+// WriteErrors returns the number of failed synchronous write/flush attempts.
+func (m *ChunkWriterManager) WriteErrors() uint64 {
+	return m.writeErrors.Load()
+}
+
+// DroppedOnFlush returns the number of entries dropped because a flush failed.
+func (m *ChunkWriterManager) DroppedOnFlush() uint64 {
+	return m.droppedOnFlush.Load()
+}
+
 // Write routes a parsed LogEntry to the active source buffer, flushing when size, date rollover,
 // or shutdown boundaries occur.
 func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
@@ -216,6 +233,9 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 	// 1. Check Date Boundary Change
 	if exists && buf.recordCount > 0 && buf.date != entryDate {
 		if err := m.flushBufferLocked(buf); err != nil {
+			m.writeErrors.Add(1)
+			m.droppedOnFlush.Add(1)
+			log.Printf("[logs] date-rollover flush failed for source %d date %s: %v", buf.sourceID, buf.date, err)
 			return err
 		}
 		buf = nil
@@ -223,12 +243,21 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 	}
 
 	// 2. Check Size Threshold
+	var flushErr error
 	if exists && buf.recordCount > 0 && len(buf.rawBuf)+recordSize > m.cfg.BlockTargetBytes {
 		if err := m.flushBufferLocked(buf); err != nil {
-			return err
+			m.writeErrors.Add(1)
+			log.Printf("[logs] size-threshold flush failed for source %d date %s: %v", buf.sourceID, buf.date, err)
+			if len(buf.rawBuf)+recordSize > DefaultMaxRetryBufferBytes {
+				m.droppedOnFlush.Add(1)
+				return err
+			}
+			// Keep the existing buffer for retry and append this entry below.
+			flushErr = err
+		} else {
+			buf = nil
+			exists = false
 		}
-		buf = nil
-		exists = false
 	}
 
 	// 3. Initialize new buffer if needed
@@ -276,7 +305,7 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 	buf.rawBuf = EncodeRecord(buf.rawBuf, entry)
 	buf.recordCount++
 
-	return nil
+	return flushErr
 }
 
 // flushBufferLocked finalizes the block header, compresses via zstd, writes to disk,
