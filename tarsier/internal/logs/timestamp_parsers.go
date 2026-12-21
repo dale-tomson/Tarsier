@@ -891,8 +891,8 @@ func (d *SourceDetector) parseEpoch(b []byte) (parsedTime, bool) {
 		return parsedTime{}, false
 	}
 
-	// Guard: trailing alphanumeric characters mean this is likely an ID or token, not an epoch
-	if idx < len(b) && isAlpha(b[idx]) {
+	// Guard: non-delimiter trailing characters mean this is likely an ID or token, not an epoch
+	if idx < len(b) && !isEpochDelimiter(b[idx]) {
 		return parsedTime{}, false
 	}
 
@@ -986,4 +986,12 @@ func (d *SourceDetector) parseTimeOnly(b []byte, readTimeNS int64) (parsedTime, 
 	}
 
 	return parsedTime{ts: ts, consumed: consumed, fmt: fmtTimeOnly}, true
+}
+
+func isEpochDelimiter(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ',', ';', ']', ')', '}', '.':
+		return true
+	}
+	return false
 }

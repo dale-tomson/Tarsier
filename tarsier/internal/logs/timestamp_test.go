@@ -894,3 +894,47 @@ func TestDetectTimestamp_ISO8601TrailingZones(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectTimestamp_EpochDelimiterGuard(t *testing.T) {
+	readTime := time.Date(2023, 11, 14, 22, 14, 0, 0, time.UTC).UnixNano()
+	epochSec := int64(1700000000) * 1e9
+
+	rejected := []string{
+		"1700000000-request started",
+		"1700000000000000_span_id",
+		"1700000000/200",
+		"1700000000:foo",
+	}
+	for _, line := range rejected {
+		t.Run("Reject_"+line, func(t *testing.T) {
+			detector := NewSourceDetector(time.UTC, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceReadTime || res.TS != readTime {
+				t.Fatalf("got src=%v ts=%d, want ReadTime %d", res.TSSrc, res.TS, readTime)
+			}
+		})
+	}
+
+	accepted := []struct {
+		line string
+		want int64
+	}{
+		{line: "1700000000 started", want: epochSec},
+		{line: "1700000000.123 msg", want: epochSec + 123000000},
+	}
+	for _, tc := range accepted {
+		t.Run("Accept_"+tc.line, func(t *testing.T) {
+			detector := NewSourceDetector(time.UTC, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(tc.line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceLine || res.TS != tc.want {
+				t.Fatalf("got src=%v ts=%d, want Line %d", res.TSSrc, res.TS, tc.want)
+			}
+		})
+	}
+}
