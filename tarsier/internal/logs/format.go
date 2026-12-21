@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
@@ -114,7 +115,7 @@ func EncodeRecord(dst []byte, entry model.LogEntry) []byte {
 		lineBytes = entry.Raw
 	}
 	if len(lineBytes) > MaxLineLength {
-		lineBytes = lineBytes[:MaxLineLength]
+		lineBytes = truncateUTF8(lineBytes, MaxLineLength)
 	}
 
 	lineLen := uint32(len(lineBytes))
@@ -140,6 +141,25 @@ func EncodeRecord(dst []byte, entry model.LogEntry) []byte {
 
 	copy(dst[start+RecordHeaderSize:], lineBytes)
 	return dst
+}
+
+// truncateUTF8 truncates b to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8(b []byte, maxBytes int) []byte {
+	if len(b) <= maxBytes {
+		return b
+	}
+	b = b[:maxBytes]
+	if len(b) == 0 || b[len(b)-1] < utf8.RuneSelf {
+		return b
+	}
+	for i := 0; i < 3 && len(b) > 0; i++ {
+		r, size := utf8.DecodeLastRune(b)
+		if r != utf8.RuneError || size > 1 {
+			break
+		}
+		b = b[:len(b)-1]
+	}
+	return b
 }
 
 // DecodeRecord decodes a single log record from src at byte offset 0.
