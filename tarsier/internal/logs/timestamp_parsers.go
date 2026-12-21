@@ -247,8 +247,11 @@ func (d *SourceDetector) parseISO8601(b []byte, readTimeNS int64) (parsedTime, b
 	offsetSec := 0
 	hasOffset := false
 	tzIdx := idx
-	if tzIdx < len(b) && b[tzIdx] == ' ' && tzIdx+1 < len(b) && (b[tzIdx+1] == '+' || b[tzIdx+1] == '-') {
-		tzIdx++
+	if tzIdx < len(b) && b[tzIdx] == ' ' && tzIdx+1 < len(b) {
+		switch b[tzIdx+1] {
+		case '+', '-', 'Z', 'z', 'U', 'u', 'G', 'g':
+			tzIdx++
+		}
 	}
 	if tzIdx < len(b) {
 		off, consumed, okOff := parseTimezoneOffset(b[tzIdx:])
@@ -984,4 +987,3 @@ func (d *SourceDetector) parseTimeOnly(b []byte, readTimeNS int64) (parsedTime, 
 
 	return parsedTime{ts: ts, consumed: consumed, fmt: fmtTimeOnly}, true
 }
-

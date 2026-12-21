@@ -83,7 +83,10 @@ func parseTimezoneOffset(b []byte) (offsetSec int, consumed int, ok bool) {
 		c1 := b[1] | 0x20
 		c2 := b[2] | 0x20
 		if (c0 == 'g' && c1 == 'm' && c2 == 't') || (c0 == 'u' && c1 == 't' && c2 == 'c') {
-			return 0, 3, true
+			if len(b) == 3 || (!isAlpha(b[3]) && (b[3] < '0' || b[3] > '9')) {
+				return 0, 3, true
+			}
+			return 0, 0, false
 		}
 	}
 	if b[0] != '+' && b[0] != '-' {

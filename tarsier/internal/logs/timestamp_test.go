@@ -857,3 +857,40 @@ func TestDetectTimestamp_PlausibilityWindow(t *testing.T) {
 		}
 	})
 }
+
+func TestDetectTimestamp_ISO8601TrailingZones(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	readTime := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC).UnixNano()
+	mustUTC := func(v string) int64 {
+		ts, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ts.UnixNano()
+	}
+	istLocal := mustUTC("2026-12-19T03:47:12+05:30")
+	cases := []struct {
+		name string
+		line string
+		want int64
+	}{
+		{name: "SpaceUTC", line: "2026-12-19 03:47:12 UTC msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "SpaceGMT", line: "2026-12-19 03:47:12 GMT msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "AttachedZ", line: "2026-12-19 03:47:12Z msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "GETIsNotGMT", line: "2026-12-19 03:47:12 GET /health", want: istLocal},
+		{name: "UTCfooRejected", line: "2026-12-19 03:47:12 UTCfoo", want: istLocal},
+		{name: "GMT2Rejected", line: "2026-12-19 03:47:12 GMT2", want: istLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			detector := NewSourceDetector(ist, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(tc.line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceLine || res.TS != tc.want {
+				t.Fatalf("got src=%v ts=%d (%v), want line %d (%v)", res.TSSrc, res.TS, time.Unix(0, res.TS).UTC(), tc.want, time.Unix(0, tc.want).UTC())
+			}
+		})
+	}
+}
