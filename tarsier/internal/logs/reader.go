@@ -134,15 +134,20 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 	cursorTS := q.CursorTS
 	cursorTie := q.CursorTie
 	isMemCursor := false
+	var posCursor parsedCursor
 
 	if q.Cursor != "" {
-		cTS, cTie, isMem, cErr := DecodeCursor(q.Cursor)
+		pc, cErr := decodeCursor(q.Cursor)
 		if cErr != nil {
 			return LogQueryResult{}, cErr
 		}
-		cursorTS = cTS
-		cursorTie = cTie
-		isMemCursor = isMem
+		if pc.positional {
+			posCursor = pc
+		} else {
+			cursorTS = pc.ts
+			cursorTie = pc.tie
+			isMemCursor = pc.isMem
+		}
 	}
 
 	var results []LogRecord
@@ -254,6 +259,12 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			return false, ctx.Err()
 		}
 
+		if posCursor.positional {
+			if cand.Date > posCursor.date || (cand.Date == posCursor.date && cand.Meta.FileOffset > posCursor.offset) {
+				return true, nil
+			}
+		}
+
 		scannedBlocks++
 
 		// Switch chunk file when date changes
@@ -303,8 +314,12 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			rec := views[i]
 
 			// Keyset boundary check
-			recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
-			if cursorTS > 0 || cursorTie > 0 {
+			if posCursor.positional {
+				if cand.Date == posCursor.date && cand.Meta.FileOffset == posCursor.offset && rec.recIdx >= posCursor.recIdx {
+					continue
+				}
+			} else if cursorTS > 0 || cursorTie > 0 {
+				recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
 				if isMemCursor {
 					if rec.ts >= cursorTS {
 						continue
@@ -785,11 +800,63 @@ func encodeRecordCursor(rec LogRecord) string {
 	parts := strings.Split(rec.ID, ":")
 	if len(parts) == 3 {
 		offset, _ := strconv.ParseInt(parts[1], 10, 64)
-		recIdx, _ := strconv.ParseUint(parts[2], 10, 32)
-		tie := (uint64(offset) << 20) | recIdx
-		return EncodeCursor(rec.TS, tie, false)
+		recIdx, _ := strconv.Atoi(parts[2])
+		return EncodeDiskCursor(parts[0], offset, recIdx)
 	}
 	return EncodeCursor(rec.TS, 0, false)
+}
+
+// EncodeDiskCursor encodes a positional disk pagination cursor for a record location.
+func EncodeDiskCursor(date string, offset int64, recIdx int) string {
+	raw := fmt.Sprintf("p:%s:%d:%d", date, offset, recIdx)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+type parsedCursor struct {
+	positional bool
+	isMem      bool
+	ts         int64
+	tie        uint64
+	date       string
+	offset     int64
+	recIdx     int
+	valid      bool
+}
+
+func decodeCursor(s string) (parsedCursor, error) {
+	if s == "" {
+		return parsedCursor{}, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return parsedCursor{}, fmt.Errorf("%w: invalid cursor encoding: %v", ErrInvalidQuery, err)
+	}
+	parts := strings.Split(string(raw), ":")
+	if len(parts) == 4 && parts[0] == "p" {
+		if !isValidDateString(parts[1]) {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor date", ErrInvalidQuery)
+		}
+		offset, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || offset < 0 {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor block offset", ErrInvalidQuery)
+		}
+		recIdx, err := strconv.Atoi(parts[3])
+		if err != nil || recIdx < 0 {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor record index", ErrInvalidQuery)
+		}
+		return parsedCursor{
+			positional: true,
+			date:       parts[1],
+			offset:     offset,
+			recIdx:     recIdx,
+			valid:      true,
+		}, nil
+	}
+	ts, tie, isMem, err := DecodeCursor(s)
+	if err != nil {
+		return parsedCursor{}, err
+	}
+	return parsedCursor{isMem: isMem, ts: ts, tie: tie, valid: true}, nil
 }
 
 // EncodeCursor produces a compact URL-safe base64 string representing a pagination cursor.
