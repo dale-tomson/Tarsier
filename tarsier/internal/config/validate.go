@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"regexp"
@@ -29,10 +30,17 @@ func ParseDuration(s string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid day duration %q: %w", s, err)
 		}
+		if math.IsNaN(days) || math.IsInf(days, 0) {
+			return 0, fmt.Errorf("invalid day duration %q", s)
+		}
 		if days < 0 {
 			return 0, fmt.Errorf("duration cannot be negative: %s", s)
 		}
-		return time.Duration(days * 24 * float64(time.Hour)), nil
+		ns := days * 24 * float64(time.Hour)
+		if ns >= float64(math.MaxInt64) {
+			return 0, fmt.Errorf("day duration overflows: %q", s)
+		}
+		return time.Duration(ns), nil
 	}
 
 	d, err := time.ParseDuration(s)
@@ -61,6 +69,9 @@ func ParseBytes(s string) (int64, error) {
 	num, err := strconv.ParseFloat(matches[1], 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid number in byte size %q: %w", s, err)
+	}
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0, fmt.Errorf("invalid number in byte size %q", s)
 	}
 	if num <= 0 {
 		return 0, fmt.Errorf("byte size must be positive: %q", s)
@@ -92,7 +103,11 @@ func ParseBytes(s string) (int64, error) {
 		return 0, fmt.Errorf("unrecognized byte size unit %q in %q", matches[2], s)
 	}
 
-	return int64(num * multiplier), nil
+	total := num * multiplier
+	if math.IsInf(total, 0) || total >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("byte size overflows: %q", s)
+	}
+	return int64(total), nil
 }
 
 // Validate checks the configuration for semantic correctness and boundary constraints.
@@ -254,6 +269,12 @@ func Validate(c *Config) error {
 	}
 	if c.Cleanup.Report.MinAttempts < 1 {
 		errs = append(errs, "cleanup.report.min_attempts must be >= 1")
+	}
+	if c.Cleanup.Report.TopPatterns < 0 {
+		errs = append(errs, "cleanup.report.top_patterns must be >= 0")
+	}
+	if c.Cleanup.Report.SampleLinesPerPattern < 0 {
+		errs = append(errs, "cleanup.report.sample_lines_per_pattern must be >= 0")
 	}
 	onFail := strings.ToLower(strings.TrimSpace(c.Cleanup.Report.OnFailure))
 	if onFail != "proceed" && onFail != "block" {

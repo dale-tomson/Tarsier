@@ -144,7 +144,7 @@ func (d *ReportDeliverer) Deliver(ctx context.Context, payload ReportPayload, is
 
 	retryDelay := 10 * time.Second
 	if d.cfg.RetryDelay != "" {
-		if parsed, err := time.ParseDuration(d.cfg.RetryDelay); err == nil && parsed > 0 {
+		if parsed, err := config.ParseDuration(d.cfg.RetryDelay); err == nil && parsed > 0 {
 			retryDelay = parsed
 		}
 	}

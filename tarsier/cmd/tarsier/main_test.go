@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/alert"
+	"github.com/dale-tomson/Tarsier/internal/api"
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/docker"
@@ -55,6 +56,30 @@ func TestParseDurationOrDefault(t *testing.T) {
 			defaultVal: 1 * time.Hour,
 			expected:   1 * time.Hour,
 		},
+		{
+			name:       "day duration 7d parses as seven days",
+			val:        "7d",
+			defaultVal: 24 * time.Hour,
+			expected:   7 * 24 * time.Hour,
+		},
+		{
+			name:       "day duration 1d parses as 24 hours",
+			val:        "1d",
+			defaultVal: 15 * time.Minute,
+			expected:   24 * time.Hour,
+		},
+		{
+			name:       "zero day duration returns default",
+			val:        "0d",
+			defaultVal: 5 * time.Minute,
+			expected:   5 * time.Minute,
+		},
+		{
+			name:       "negative day duration returns default",
+			val:        "-1d",
+			defaultVal: 1 * time.Hour,
+			expected:   1 * time.Hour,
+		},
 	}
 
 	for _, tt := range tests {
@@ -67,7 +92,7 @@ func TestParseDurationOrDefault(t *testing.T) {
 	}
 }
 
-func TestReloadAlertingOnSIGHUP_ResetsSourceResolver(t *testing.T) {
+func TestServerReload_ResetsSourceResolver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -100,13 +125,23 @@ func TestReloadAlertingOnSIGHUP_ResetsSourceResolver(t *testing.T) {
 		t.Fatalf("cached ResolveSource before SIGHUP = %q; want %q", got, "container:api-v1")
 	}
 
-	reloadAlertingOnSIGHUP(&alertingComponents{sourceResolver: resolver}, nil)
+	reloaded := config.NewDefaultConfig()
+	srv, err := api.NewServer(api.ServerConfig{
+		Config: config.NewDefaultConfig(),
+		OnReload: func(*config.Config) {
+			resolver.Reset()
+		},
+	})
+	if err != nil {
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	srv.Reload(reloaded)
 	if resolver.Len() != 0 {
-		t.Fatalf("cache Len after SIGHUP reload = %d; want 0", resolver.Len())
+		t.Fatalf("cache Len after reload = %d; want 0", resolver.Len())
 	}
 
 	if got := resolver.ResolveSource("1"); got != "container:api-v2" {
-		t.Fatalf("ResolveSource after SIGHUP reload = %q; want %q", got, "container:api-v2")
+		t.Fatalf("ResolveSource after reload = %q; want %q", got, "container:api-v2")
 	}
 }
 

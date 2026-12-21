@@ -156,8 +156,9 @@ func main() {
 			log.Printf("Error reloading configuration: %v (retaining previous configuration)", err)
 			return
 		}
-		cfg = reloaded
-		reloadAlertingOnSIGHUP(alerting, reloaded)
+		if restartRequired := server.Reload(reloaded); len(restartRequired) > 0 {
+			log.Printf("Restart required for changes to: %v", restartRequired)
+		}
 		log.Printf("Configuration successfully reloaded")
 	})
 

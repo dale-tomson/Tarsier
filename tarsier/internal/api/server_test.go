@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/dale-tomson/Tarsier/internal/alert"
 	"github.com/dale-tomson/Tarsier/internal/auth"
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
@@ -749,5 +750,87 @@ func TestAlertsAPI_ListRulesDoesNotLeakDBError(t *testing.T) {
 		if strings.Contains(body, leaked) {
 			t.Fatalf("response leaked %q: %s", leaked, rec.Body.String())
 		}
+	}
+}
+
+func TestServer_Reload_AppliesLiveAndReportsRestartRequired(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	oldCfg := config.NewDefaultConfig()
+	dispatcher, err := alert.NewDispatcher(oldCfg.Notifiers, store)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	defer dispatcher.Close(ctx)
+
+	reloaded := 0
+	srv, err := NewServer(ServerConfig{
+		Config:     oldCfg,
+		Dispatcher: dispatcher,
+		OnReload: func(*config.Config) {
+			reloaded++
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	if _, err := srv.queryCache.GetOrCompute("prefill", func() ([]byte, error) { return []byte("x"), nil }); err != nil {
+		t.Fatalf("prefill cache: %v", err)
+	}
+	if srv.queryCache.Len() != 1 {
+		t.Fatalf("expected 1 cached entry, got %d", srv.queryCache.Len())
+	}
+
+	newCfg := config.NewDefaultConfig()
+	newCfg.Notifiers.Discord = config.DiscordNotifierConfig{
+		Enabled:    true,
+		WebhookURL: "https://discord.com/api/webhooks/1/token",
+	}
+	newCfg.Server.Listen = ":9090"
+	newCfg.Cleanup.Schedule = "0 4 * * *"
+
+	restart := srv.Reload(newCfg)
+	if len(restart) != 2 || restart[0] != "server.listen" || restart[1] != "cleanup.schedule" {
+		t.Errorf("restart_required = %v, want [server.listen cleanup.schedule]", restart)
+	}
+	if !dispatcher.HasChannel("discord") {
+		t.Errorf("dispatcher did not pick up discord channel after reload")
+	}
+	if reloaded != 1 {
+		t.Errorf("OnReload called %d times, want 1", reloaded)
+	}
+	if srv.queryCache.Len() != 0 {
+		t.Errorf("queryCache not invalidated after reload, len=%d", srv.queryCache.Len())
+	}
+	srv.mu.RLock()
+	gotListen := srv.cfg.Server.Listen
+	srv.mu.RUnlock()
+	if gotListen != ":9090" {
+		t.Errorf("s.cfg.Server.Listen = %q, want :9090", gotListen)
+	}
+}
+
+func TestNewServer_UsesConfiguredCacheTTLs(t *testing.T) {
+	cfg := config.NewDefaultConfig()
+	cfg.Cache.QueryTTL = "250ms"
+	cfg.Cache.OverviewTTL = "5s"
+
+	srv, err := NewServer(ServerConfig{Config: cfg})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if srv.queryCache.ttl != 250*time.Millisecond {
+		t.Errorf("queryCache.ttl = %v, want 250ms", srv.queryCache.ttl)
+	}
+	if srv.overviewTTL != 5*time.Second {
+		t.Errorf("overviewTTL = %v, want 5s", srv.overviewTTL)
 	}
 }

@@ -653,3 +653,28 @@ func TestSMTPReportSender_CommaSeparatedRecipients(t *testing.T) {
 		t.Errorf("expected second RCPT TO:<123daletomson@gmail.com>, got %q", rcptCommands[1])
 	}
 }
+
+func TestReportDeliverer_DayDurationRetryDelay(t *testing.T) {
+	sender := &mockSender{name: "discord", failCount: 1}
+	enabled := true
+	cfg := config.CleanupReportConfig{
+		Enabled:     &enabled,
+		Channels:    []string{"discord"},
+		MinAttempts: 2,
+		RetryDelay:  "1d",
+		OnFailure:   "proceed",
+	}
+	var slept []time.Duration
+	deliverer := NewReportDeliverer(cfg, []ReportSender{sender},
+		WithDelivererSleeper(func(ctx context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		}),
+	)
+	if _, err := deliverer.Deliver(context.Background(), ReportPayload{Format: "text", Filename: "r.txt", BodyText: "body"}, false); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if len(slept) != 1 || slept[0] != 24*time.Hour {
+		t.Errorf("slept = %v, want [24h]", slept)
+	}
+}

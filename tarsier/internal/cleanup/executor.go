@@ -473,7 +473,81 @@ func (e *RetentionExecutor) PruneMetrics(ctx context.Context, plan RetentionPlan
 		totalPruned += stats.RowsDeleted
 	}
 
+	// 4. sample_1d
+	if plan.Rollup1dCutoff > 0 {
+		stats, err := e.PruneTableChunked(ctx, e.metricsDB, "sample_1d", "ts", true, plan.Rollup1dCutoff)
+		if err != nil && !strings.Contains(err.Error(), "no such table") {
+			return totalPruned, err
+		}
+		totalPruned += stats.RowsDeleted
+	}
+
 	return totalPruned, nil
+}
+
+// EnforceMetricsSizeCap deletes the oldest sample_raw rows in bounded chunks until
+// the metrics database's logical size (page_count * page_size) is within maxBytes.
+func (e *RetentionExecutor) EnforceMetricsSizeCap(ctx context.Context, maxBytes int64) (int64, error) {
+	if e.metricsDB == nil || maxBytes <= 0 {
+		return 0, nil
+	}
+	size, err := e.metricsLogicalSize(ctx)
+	if err != nil || size <= maxBytes {
+		return 0, err
+	}
+
+	var total int64
+	for size > maxBytes {
+		if ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		var deleted int64
+		err := e.metricsDB.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			res, execErr := tx.ExecContext(txCtx, `
+				DELETE FROM sample_raw
+				WHERE (series_id, ts) IN (
+					SELECT series_id, ts FROM sample_raw
+					ORDER BY ts ASC
+					LIMIT ?
+				);`, e.batchSize)
+			if execErr != nil {
+				return execErr
+			}
+			deleted, execErr = res.RowsAffected()
+			return execErr
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "no such table") {
+				return total, nil
+			}
+			return total, fmt.Errorf("enforce metrics size cap: %w", err)
+		}
+		if deleted == 0 {
+			break
+		}
+		total += deleted
+
+		// Reclaim freed pages so the logical size reflects the deletions.
+		_ = e.metricsDB.ExecRawWrite(ctx, func(rawCtx context.Context, conn *sql.Conn) error {
+			_, vErr := conn.ExecContext(rawCtx, "PRAGMA incremental_vacuum;")
+			return vErr
+		})
+		if size, err = e.metricsLogicalSize(ctx); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (e *RetentionExecutor) metricsLogicalSize(ctx context.Context) (int64, error) {
+	var pages, pageSize int64
+	if err := e.metricsDB.RO.QueryRowContext(ctx, "PRAGMA page_count;").Scan(&pages); err != nil {
+		return 0, err
+	}
+	if err := e.metricsDB.RO.QueryRowContext(ctx, "PRAGMA page_size;").Scan(&pageSize); err != nil {
+		return 0, err
+	}
+	return pages * pageSize, nil
 }
 
 // PruneEvents prunes expired container_event and alert_event rows in config.db.

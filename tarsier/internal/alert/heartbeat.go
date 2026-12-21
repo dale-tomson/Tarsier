@@ -113,7 +113,7 @@ func (w *HeartbeatWorker) applyConfig(cfg config.HeartbeatConfig) error {
 	w.cfg = cfg
 	w.interval = 60 * time.Second
 	if cfg.Interval != "" {
-		if d, err := time.ParseDuration(cfg.Interval); err == nil && d > 0 {
+		if d, err := config.ParseDuration(cfg.Interval); err == nil && d > 0 {
 			w.interval = d
 		}
 	}
@@ -124,7 +124,7 @@ func (w *HeartbeatWorker) applyConfig(cfg config.HeartbeatConfig) error {
 
 	w.timeout = 10 * time.Second
 	if cfg.Timeout != "" {
-		if d, err := time.ParseDuration(cfg.Timeout); err == nil && d > 0 {
+		if d, err := config.ParseDuration(cfg.Timeout); err == nil && d > 0 {
 			w.timeout = d
 		}
 	}

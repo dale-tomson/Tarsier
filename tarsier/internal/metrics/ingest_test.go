@@ -2,7 +2,10 @@ package metrics_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -49,10 +52,16 @@ func TestSeriesRegistry_CacheAndPersist(t *testing.T) {
 		t.Fatalf("expected id for disk_used_pct, got %d", id3)
 	}
 
-	// 4th series must exceed maxSeries cap of 3
-	_, err = reg.GetOrCreate(ctx, "disk:/mnt", "disk_used_pct")
-	if err != metrics.ErrMaxSeriesExceeded {
-		t.Fatalf("expected ErrMaxSeriesExceeded, got: %v", err)
+	// 4th series evicts the least-recently-used in-memory series at the cap of 3
+	id4, err := reg.GetOrCreate(ctx, "disk:/mnt", "disk_used_pct")
+	if err != nil || id4 <= 0 {
+		t.Fatalf("expected eviction-based id for disk_used_pct, got %d (err: %v)", id4, err)
+	}
+	if reg.Count() != 3 {
+		t.Fatalf("expected in-memory series count capped at 3, got %d", reg.Count())
+	}
+	if _, ok := reg.Lookup("host", "cpu_pct"); ok {
+		t.Fatalf("expected least-recently-used series to be evicted from memory")
 	}
 
 	// Verify persistence in SQLite
@@ -60,8 +69,8 @@ func TestSeriesRegistry_CacheAndPersist(t *testing.T) {
 	if err := store.Metrics.RO.QueryRowContext(ctx, "SELECT COUNT(*) FROM series;").Scan(&count); err != nil {
 		t.Fatalf("count series in DB failed: %v", err)
 	}
-	if count != 3 {
-		t.Fatalf("expected 3 persisted series rows, got %d", count)
+	if count != 4 {
+		t.Fatalf("expected 4 persisted series rows, got %d", count)
 	}
 
 	// Warmup test: new registry instance reading existing DB
@@ -69,8 +78,8 @@ func TestSeriesRegistry_CacheAndPersist(t *testing.T) {
 	if err := reg2.LoadSeries(ctx); err != nil {
 		t.Fatalf("LoadSeries failed: %v", err)
 	}
-	if reg2.Count() != 3 {
-		t.Fatalf("expected 3 loaded series in warmed registry, got %d", reg2.Count())
+	if reg2.Count() != 4 {
+		t.Fatalf("expected 4 loaded series in warmed registry, got %d", reg2.Count())
 	}
 
 	cachedID, ok := reg2.Lookup("host", "cpu_pct")
@@ -247,5 +256,162 @@ func BenchmarkIngestor_5000Samples(b *testing.B) {
 		if err := ing.Close(ctx); err != nil {
 			b.Fatalf("Close failed: %v", err)
 		}
+	}
+}
+
+func TestSeriesRegistry_RollbackDoesNotCacheID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	reg := metrics.NewSeriesRegistry(store.Metrics, 10)
+	forcedErr := errors.New("forced rollback")
+	err = store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		staged := make(map[metrics.SeriesKey]int64)
+		if _, txErr := reg.GetOrCreateWithTxStaged(txCtx, tx, "host", "cpu_pct", staged); txErr != nil {
+			return txErr
+		}
+		return forcedErr
+	})
+	if !errors.Is(err, forcedErr) {
+		t.Fatalf("expected forced rollback error, got %v", err)
+	}
+	if _, ok := reg.Lookup("host", "cpu_pct"); ok {
+		t.Fatalf("rolled-back series must not be cached")
+	}
+
+	id, err := reg.GetOrCreate(ctx, "host", "mem_pct")
+	if err != nil {
+		t.Fatalf("GetOrCreate mem_pct: %v", err)
+	}
+	if id != 1 {
+		t.Fatalf("expected reused rowid 1 for mem_pct, got %d", id)
+	}
+	if _, ok := reg.Lookup("host", "cpu_pct"); ok {
+		t.Fatalf("cpu_pct must still not be cached")
+	}
+}
+
+func TestIngestor_PushDropsNaNAndInf(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	ing, err := metrics.NewIngestor(store.Metrics, metrics.IngestOptions{
+		MaxBatchSize:  100,
+		FlushInterval: 100 * time.Millisecond,
+		QueueCapacity: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewIngestor failed: %v", err)
+	}
+
+	got := ing.Push(
+		model.MetricSample{Entity: "host", Metric: "m_nan", TS: 100, Value: math.NaN()},
+		model.MetricSample{Entity: "host", Metric: "m_pinf", TS: 100, Value: math.Inf(1)},
+		model.MetricSample{Entity: "host", Metric: "m_ninf", TS: 100, Value: math.Inf(-1)},
+		model.MetricSample{Entity: "host", Metric: "m_ok", TS: 100, Value: 42.5},
+	)
+	if got != 1 {
+		t.Fatalf("Push accepted = %d, want 1", got)
+	}
+	if _, ok := ing.Cache().GetLatest("host", "m_nan"); ok {
+		t.Errorf("NaN sample should not be in hot cache")
+	}
+	if pt, ok := ing.Cache().GetLatest("host", "m_ok"); !ok || pt.Value != 42.5 {
+		t.Errorf("valid sample missing from hot cache: %+v ok=%v", pt, ok)
+	}
+
+	if err := ing.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	var count int
+	if err := store.Metrics.RO.QueryRowContext(ctx, "SELECT COUNT(*) FROM sample_raw;").Scan(&count); err != nil {
+		t.Fatalf("count sample_raw: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("sample_raw rows = %d, want 1", count)
+	}
+}
+
+func TestIngestor_FlushBatchRowByRowFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.Metrics.RW.ExecContext(ctx,
+		`CREATE TRIGGER fail_bad BEFORE INSERT ON sample_raw WHEN NEW.ts = 999 BEGIN SELECT RAISE(ABORT, 'bad row'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	ing, err := metrics.NewIngestor(store.Metrics, metrics.IngestOptions{
+		MaxBatchSize:  100,
+		FlushInterval: 100 * time.Millisecond,
+		QueueCapacity: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewIngestor failed: %v", err)
+	}
+
+	ing.Push(
+		model.MetricSample{Entity: "svc-a", Metric: "cpu_pct", TS: 100, Value: 1.0},
+		model.MetricSample{Entity: "svc-b", Metric: "cpu_pct", TS: 999, Value: 2.0},
+	)
+	if err := ing.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	var count int
+	if err := store.Metrics.RO.QueryRowContext(ctx, "SELECT COUNT(*) FROM sample_raw WHERE ts = 100;").Scan(&count); err != nil {
+		t.Fatalf("count sample_raw: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected valid row inserted by fallback, got count %d", count)
+	}
+	if _, ok := ing.Registry().Lookup("svc-a", "cpu_pct"); !ok {
+		t.Errorf("expected svc-a series committed to registry cache")
+	}
+}
+
+func TestSeriesRegistry_EvictsIdleSeriesAtCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := db.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	reg := metrics.NewSeriesRegistry(store.Metrics, 2)
+	if _, err := reg.GetOrCreate(ctx, "s1", "cpu_pct"); err != nil {
+		t.Fatalf("GetOrCreate s1: %v", err)
+	}
+	if _, err := reg.GetOrCreate(ctx, "s2", "cpu_pct"); err != nil {
+		t.Fatalf("GetOrCreate s2: %v", err)
+	}
+	if _, err := reg.GetOrCreate(ctx, "s3", "cpu_pct"); err != nil {
+		t.Fatalf("GetOrCreate s3 at cap: %v", err)
+	}
+	if reg.Count() != 2 {
+		t.Fatalf("Count = %d, want 2", reg.Count())
+	}
+	if reg.Evicted() != 1 {
+		t.Fatalf("Evicted = %d, want 1", reg.Evicted())
 	}
 }

@@ -24,6 +24,7 @@ type RetentionPlan struct {
 	RawCutoffTS        int64 // Unix seconds for metrics.db sample_raw
 	Rollup1mCutoff     int64 // Unix seconds for metrics.db sample_1m
 	Rollup5mCutoff     int64 // Unix seconds for metrics.db sample_5m
+	Rollup1dCutoff     int64 // Unix seconds for metrics.db sample_1d
 	EventsCutoffTS     int64 // Unix seconds for config.db container_event / alert_event
 	ContainersCutoffTS int64 // Unix seconds for config.db exited container pruning
 	ExpiredChunks      []ExpiredChunkFile

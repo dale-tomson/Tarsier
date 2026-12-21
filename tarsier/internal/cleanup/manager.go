@@ -322,6 +322,18 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 	}
 	result.MetricsDeleted = metricsPruned
 
+	// Metrics DB size cap
+	if metricsMaxSize, pErr := config.ParseBytes(m.cfg.Storage.MetricsMaxSize); pErr == nil && metricsMaxSize > 0 {
+		capPruned, capErr := m.executor.EnforceMetricsSizeCap(ctx, metricsMaxSize)
+		if capErr != nil {
+			log.Printf("[cleanup] [%s] metrics size cap enforcement warning: %v", trigger, capErr)
+		}
+		if capPruned > 0 {
+			result.MetricsDeleted += capPruned
+			log.Printf("[cleanup] [%s] metrics size cap enforced: pruned %d oldest sample_raw rows", trigger, capPruned)
+		}
+	}
+
 	// D. Prune Config DB rows
 	eventsPruned, err := m.executor.PruneEvents(ctx, plan)
 	if err != nil {
@@ -416,7 +428,15 @@ func (m *CleanupManager) ComputeRetentionPlan(now time.Time, dryRun bool) (Reten
 		}
 	}
 
-	// 5. Events cutoff (defaults to 30d or Rollup5m cutoff)
+	// 5. Rollup 1d cutoff
+	if m.cfg.Retention.Metrics1d != "" {
+		d, err := config.ParseDuration(m.cfg.Retention.Metrics1d)
+		if err == nil && d > 0 {
+			plan.Rollup1dCutoff = now.Add(-d).Unix()
+		}
+	}
+
+	// 6. Events cutoff (defaults to 30d or Rollup5m cutoff)
 	if plan.Rollup5mCutoff > 0 {
 		plan.EventsCutoffTS = plan.Rollup5mCutoff
 	} else {

@@ -377,13 +377,10 @@ func (s *Server) handleSystemReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	s.cfg = newCfg
-	s.mu.Unlock()
+	restartRequired := s.Reload(newCfg)
 
-	if s.queryCache != nil {
-		s.queryCache.Invalidate()
-	}
-
-	auth.WriteJSON(w, http.StatusOK, newCfg.Sanitized())
+	auth.WriteJSON(w, http.StatusOK, map[string]any{
+		"config":           newCfg.Sanitized(),
+		"restart_required": restartRequired,
+	})
 }

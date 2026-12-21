@@ -2,10 +2,13 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"gopkg.in/yaml.v3"
@@ -33,31 +36,44 @@ func ResolveConfigPath(cliFlag string) string {
 	return "./tarsier.yaml"
 }
 
-// LoadBytes parses raw YAML configuration bytes with ${VAR} expansion,
-// strict unknown field checking, default application, and semantic validation.
+// LoadBytes parses raw YAML configuration bytes with ${VAR} expansion on string
+// scalars, strict unknown field checking, defaults, and semantic validation.
 func LoadBytes(raw []byte) (*Config, error) {
-	// 1. Expand environment variables
-	expanded, err := ExpandEnv(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to expand environment variables: %w", err)
-	}
-
-	// 2. Decode YAML with strict KnownFields(true)
+	// 1. Decode the first YAML document into a node tree so comments are never expanded.
 	cfg := NewDefaultConfig()
-	dec := yaml.NewDecoder(bytes.NewReader(expanded))
-	dec.KnownFields(true)
-
-	if err := dec.Decode(cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
 		if err == io.EOF {
-			// Empty input, apply defaults
-			cfg.ApplyDefaults()
+			// Empty input, defaults are already applied
 			return cfg, Validate(cfg)
 		}
 		return nil, fmt.Errorf("failed to parse yaml configuration: %w", err)
 	}
 
-	// 3. Ensure defaults for omitted fields
-	cfg.ApplyDefaults()
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("multiple YAML documents are not supported")
+	}
+
+	// 2. Expand environment variables in string scalar values only.
+	if err := expandNode(&doc); err != nil {
+		return nil, fmt.Errorf("failed to expand environment variables: %w", err)
+	}
+	if doc.Kind == 0 {
+		return cfg, Validate(cfg)
+	}
+
+	// 3. Re-encode and decode with strict KnownFields(true) onto the pre-seeded defaults.
+	expanded, err := yaml.Marshal(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode expanded yaml configuration: %w", err)
+	}
+	dec = yaml.NewDecoder(bytes.NewReader(expanded))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse yaml configuration: %w", err)
+	}
 
 	// 4. Validate
 	if err := Validate(cfg); err != nil {
@@ -65,6 +81,30 @@ func LoadBytes(raw []byte) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// expandNode recursively expands ${VAR} references in string scalar values.
+func expandNode(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!str" && strings.Contains(n.Value, "$") {
+		expanded, unset, err := expandEnvString(n.Value)
+		if err != nil {
+			return err
+		}
+		for _, name := range unset {
+			log.Printf("config: warning: environment variable %q is unset and has no default", name)
+		}
+		n.Value = expanded
+		if n.Style == 0 {
+			// Plain scalars re-infer their YAML type, matching textual substitution.
+			n.Tag = ""
+		}
+	}
+	for _, child := range n.Content {
+		if err := expandNode(child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Load reads a configuration file from the specified path, expands environment variables,

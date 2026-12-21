@@ -305,7 +305,7 @@ func (s *Server) queryHostMetrics(ctx context.Context, entity, metric string, fr
 // handleDailySummary serves GET /api/v1/metrics/daily/summary.
 func (s *Server) handleDailySummary(w http.ResponseWriter, r *http.Request) {
 	cacheKey := r.Method + "?" + r.URL.RawQuery
-	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
+	data, err := s.queryCache.GetOrComputeWithTTL(cacheKey, s.overviewTTL, func() ([]byte, error) {
 		resp, queryErr := s.computeDailySummary(r.Context())
 		if queryErr != nil {
 			return nil, queryErr

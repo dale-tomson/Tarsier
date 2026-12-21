@@ -800,3 +800,153 @@ func TestConfigSanitized_RedactsHeartbeatURL(t *testing.T) {
 		})
 	}
 }
+
+func TestExpandEnvString_EscapeAndUnsetWarning(t *testing.T) {
+	t.Setenv("ESC_VAR", "value")
+
+	out, unset, err := expandEnvString("a $${ESC_VAR} b ${ESC_VAR} c ${MISSING_ESC_VAR}")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "a ${ESC_VAR} b value c "
+	if out != want {
+		t.Errorf("got %q, want %q", out, want)
+	}
+	if len(unset) != 1 || unset[0] != "MISSING_ESC_VAR" {
+		t.Errorf("unset = %v, want [MISSING_ESC_VAR]", unset)
+	}
+}
+
+func TestLoadBytes_EnvCommentsAndSpecialChars(t *testing.T) {
+	t.Setenv("SPECIAL_PASS", "abc #123: xyz")
+	t.Setenv("SMTP_ENABLED_TEST", "true")
+	t.Setenv("SMTP_PORT_TEST", "2525")
+
+	t.Run("comment with invalid variable does not error", func(t *testing.T) {
+		raw := "# example: ${invalid-name} ${UNCLOSED\nserver:\n  listen: :9090\n"
+		cfg, err := LoadBytes([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Server.Listen != ":9090" {
+			t.Errorf("listen = %q, want :9090", cfg.Server.Listen)
+		}
+	})
+
+	t.Run("special characters do not corrupt yaml", func(t *testing.T) {
+		raw := "notifiers:\n  email:\n    password: ${SPECIAL_PASS}\n"
+		cfg, err := LoadBytes([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Notifiers.Email.Password != "abc #123: xyz" {
+			t.Errorf("password = %q, want %q", cfg.Notifiers.Email.Password, "abc #123: xyz")
+		}
+	})
+
+	t.Run("plain scalars keep inferred yaml types", func(t *testing.T) {
+		raw := "notifiers:\n  email:\n    enabled: ${SMTP_ENABLED_TEST}\n    smtp_host: smtp.example.com\n    smtp_port: ${SMTP_PORT_TEST}\n    from: alerts@example.com\n    to: [admin@example.com]\n"
+		cfg, err := LoadBytes([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Notifiers.Email.Enabled {
+			t.Errorf("email.enabled = false, want true")
+		}
+		if cfg.Notifiers.Email.SMTPPort != 2525 {
+			t.Errorf("email.smtp_port = %d, want 2525", cfg.Notifiers.Email.SMTPPort)
+		}
+	})
+
+	t.Run("escaped literal stays literal", func(t *testing.T) {
+		raw := "notifiers:\n  email:\n    from: $${LITERAL}\n"
+		cfg, err := LoadBytes([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Notifiers.Email.From != "${LITERAL}" {
+			t.Errorf("email.from = %q, want ${LITERAL}", cfg.Notifiers.Email.From)
+		}
+	})
+
+	t.Run("unset without default resolves empty", func(t *testing.T) {
+		raw := "notifiers:\n  email:\n    from: ${DEFINITELY_UNSET_VAR_QQ}\n"
+		cfg, err := LoadBytes([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Notifiers.Email.From != "" {
+			t.Errorf("email.from = %q, want empty", cfg.Notifiers.Email.From)
+		}
+	})
+
+	t.Run("unknown fields still rejected", func(t *testing.T) {
+		raw := "server:\n  bogus_key: 1\n"
+		if _, err := LoadBytes([]byte(raw)); err == nil {
+			t.Fatal("expected error for unknown field")
+		}
+	})
+}
+
+func TestLoadBytes_ExplicitZeroValues(t *testing.T) {
+	t.Run("cleanup batch_size zero fails validation", func(t *testing.T) {
+		_, err := LoadBytes([]byte("cleanup:\n  batch_size: 0\n"))
+		if err == nil || !strings.Contains(err.Error(), "cleanup.batch_size") {
+			t.Fatalf("expected cleanup.batch_size error, got %v", err)
+		}
+	})
+
+	t.Run("cache max_sources zero fails validation", func(t *testing.T) {
+		_, err := LoadBytes([]byte("cache:\n  max_sources: 0\n"))
+		if err == nil || !strings.Contains(err.Error(), "cache.max_sources") {
+			t.Fatalf("expected cache.max_sources error, got %v", err)
+		}
+	})
+
+	t.Run("report top_patterns zero preserved", func(t *testing.T) {
+		cfg, err := LoadBytes([]byte("cleanup:\n  report:\n    top_patterns: 0\n    sample_lines_per_pattern: 0\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Cleanup.Report.TopPatterns != 0 || cfg.Cleanup.Report.SampleLinesPerPattern != 0 {
+			t.Errorf("got top_patterns=%d sample_lines=%d, want 0 and 0",
+				cfg.Cleanup.Report.TopPatterns, cfg.Cleanup.Report.SampleLinesPerPattern)
+		}
+	})
+
+	t.Run("omitted fields keep defaults", func(t *testing.T) {
+		cfg, err := LoadBytes([]byte("server:\n  listen: :9091\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Cleanup.BatchSize != 5000 {
+			t.Errorf("cleanup.batch_size = %d, want 5000", cfg.Cleanup.BatchSize)
+		}
+		if cfg.Cache.MetricMaxSeries != 2000 {
+			t.Errorf("cache.metric_max_series = %d, want 2000", cfg.Cache.MetricMaxSeries)
+		}
+	})
+}
+
+func TestParseBytes_Overflow(t *testing.T) {
+	for _, in := range []string{"99999999TiB", "10000000000000000000B"} {
+		if _, err := ParseBytes(in); err == nil {
+			t.Errorf("ParseBytes(%q) expected overflow error, got nil", in)
+		}
+	}
+}
+
+func TestParseDuration_InfAndOverflow(t *testing.T) {
+	for _, in := range []string{"infd", "Infd", "nand", "99999999d"} {
+		if _, err := ParseDuration(in); err == nil {
+			t.Errorf("ParseDuration(%q) expected error, got nil", in)
+		}
+	}
+}
+
+func TestLoadBytes_RejectsMultipleDocuments(t *testing.T) {
+	raw := "server:\n  listen: :8080\n---\nauth:\n  lockout: 1m\n"
+	if _, err := LoadBytes([]byte(raw)); err == nil {
+		t.Fatal("expected error for multiple YAML documents")
+	}
+}

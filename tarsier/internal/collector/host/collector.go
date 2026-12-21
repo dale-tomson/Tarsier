@@ -60,12 +60,15 @@ type HostCollector struct {
 	hostRoot string
 	interval time.Duration
 
-	mu          sync.Mutex
-	hasBaseline bool
-	prevCPUs    map[string]cpuTicks
-	prevDiskIO  diskIOSnapshot
-	prevNetIO   netIOSnapshot
-	prevTime    time.Time
+	mu              sync.Mutex
+	hasCPUBaseline  bool
+	prevCPUs        map[string]cpuTicks
+	hasDiskBaseline bool
+	prevDiskIO      diskIOSnapshot
+	prevDiskTime    time.Time
+	hasNetBaseline  bool
+	prevNetIO       netIOSnapshot
+	prevNetTime     time.Time
 
 	dropped atomic.Uint64
 }
@@ -89,7 +92,7 @@ func NewCollector(cfg config.HostConfig, out chan<- model.MetricSample, opts ...
 
 	interval := 10 * time.Second
 	if cfg.Interval != "" {
-		if d, err := time.ParseDuration(cfg.Interval); err == nil && d > 0 {
+		if d, err := config.ParseDuration(cfg.Interval); err == nil && d > 0 {
 			interval = d
 		}
 	}
@@ -127,10 +130,8 @@ func (c *HostCollector) emit(ctx context.Context, s model.MetricSample) {
 }
 
 // Collect executes a single telemetry gathering pass across host subsystems.
+// Reads (including statfs) happen outside c.mu; the mutex only serializes baseline state.
 func (c *HostCollector) Collect(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	now := time.Now()
 	nowUnix := now.Unix()
 
@@ -161,7 +162,7 @@ func (c *HostCollector) Collect(ctx context.Context) error {
 	// 4. Filesystem Discovery & Space (Gauge)
 	mounts, errMounts := discoverMounts(c.hostProc, c.cfg.Disks, c.cfg.DiskExcludeFS)
 	if errMounts == nil {
-		spaceSamples := readDiskSpace(mounts, c.hostRoot, nowUnix)
+		spaceSamples := readDiskSpace(ctx, mounts, c.hostRoot, nowUnix)
 		for _, s := range spaceSamples {
 			c.emit(ctx, s)
 		}
@@ -181,91 +182,93 @@ func (c *HostCollector) Collect(ctx context.Context) error {
 		log.Printf("host collector: warning reading net/dev: %v", errNetIO)
 	}
 
-	// Check if this is the first tick (baseline capture)
-	if !c.hasBaseline {
-		if errCPU == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// 7. Emit CPU % deltas using an independent baseline
+	if errCPU == nil {
+		if !c.hasCPUBaseline {
+			c.prevCPUs = currCPUs
+			c.hasCPUBaseline = true
+		} else {
+			if prev, ok := c.prevCPUs["cpu"]; ok {
+				if curr, ok := currCPUs["cpu"]; ok && curr.total > prev.total {
+					c.emit(ctx, model.MetricSample{
+						Entity: "host",
+						Metric: "cpu_pct",
+						TS:     nowUnix,
+						Value:  computeCPUPercentage(prev, curr),
+					})
+				}
+			}
 			c.prevCPUs = currCPUs
 		}
-		if errDiskIO == nil {
+	}
+
+	// 8. Emit Disk I/O bps deltas using an independent baseline
+	if errDiskIO == nil {
+		if !c.hasDiskBaseline {
 			c.prevDiskIO = currDiskIO
-		}
-		if errNetIO == nil {
-			c.prevNetIO = currNetIO
-		}
-		c.prevTime = now
-		c.hasBaseline = true
-		return nil
-	}
-
-	// Calculate delta elapsed time
-	deltaSec := now.Sub(c.prevTime).Seconds()
-	if deltaSec <= 0 {
-		deltaSec = 1.0
-	}
-
-	// Emit CPU % deltas
-	if errCPU == nil {
-		if prevTotal, ok := c.prevCPUs["cpu"]; ok {
-			if currTotal, ok := currCPUs["cpu"]; ok {
-				cpuPct := computeCPUPercentage(prevTotal, currTotal)
+			c.prevDiskTime = now
+			c.hasDiskBaseline = true
+		} else {
+			deltaSec := now.Sub(c.prevDiskTime).Seconds()
+			if deltaSec <= 0 {
+				deltaSec = 1.0
+			}
+			if currDiskIO.readBytes >= c.prevDiskIO.readBytes {
 				c.emit(ctx, model.MetricSample{
 					Entity: "host",
-					Metric: "cpu_pct",
+					Metric: "disk_read_bps",
 					TS:     nowUnix,
-					Value:  cpuPct,
+					Value:  float64(currDiskIO.readBytes-c.prevDiskIO.readBytes) / deltaSec,
 				})
 			}
+			if currDiskIO.writeBytes >= c.prevDiskIO.writeBytes {
+				c.emit(ctx, model.MetricSample{
+					Entity: "host",
+					Metric: "disk_write_bps",
+					TS:     nowUnix,
+					Value:  float64(currDiskIO.writeBytes-c.prevDiskIO.writeBytes) / deltaSec,
+				})
+			}
+			c.prevDiskIO = currDiskIO
+			c.prevDiskTime = now
 		}
-		c.prevCPUs = currCPUs
 	}
 
-	// Emit Disk I/O bps deltas
-	if errDiskIO == nil {
-		if currDiskIO.readBytes >= c.prevDiskIO.readBytes {
-			readBps := float64(currDiskIO.readBytes-c.prevDiskIO.readBytes) / deltaSec
-			c.emit(ctx, model.MetricSample{
-				Entity: "host",
-				Metric: "disk_read_bps",
-				TS:     nowUnix,
-				Value:  readBps,
-			})
-		}
-		if currDiskIO.writeBytes >= c.prevDiskIO.writeBytes {
-			writeBps := float64(currDiskIO.writeBytes-c.prevDiskIO.writeBytes) / deltaSec
-			c.emit(ctx, model.MetricSample{
-				Entity: "host",
-				Metric: "disk_write_bps",
-				TS:     nowUnix,
-				Value:  writeBps,
-			})
-		}
-		c.prevDiskIO = currDiskIO
-	}
-
-	// Emit Network I/O bps deltas
+	// 9. Emit Network I/O bps deltas using an independent baseline
 	if errNetIO == nil {
-		if currNetIO.rxBytes >= c.prevNetIO.rxBytes {
-			rxBps := float64(currNetIO.rxBytes-c.prevNetIO.rxBytes) / deltaSec
-			c.emit(ctx, model.MetricSample{
-				Entity: "host",
-				Metric: "net_rx_bps",
-				TS:     nowUnix,
-				Value:  rxBps,
-			})
+		if !c.hasNetBaseline {
+			c.prevNetIO = currNetIO
+			c.prevNetTime = now
+			c.hasNetBaseline = true
+		} else {
+			deltaSec := now.Sub(c.prevNetTime).Seconds()
+			if deltaSec <= 0 {
+				deltaSec = 1.0
+			}
+			if currNetIO.rxBytes >= c.prevNetIO.rxBytes {
+				c.emit(ctx, model.MetricSample{
+					Entity: "host",
+					Metric: "net_rx_bps",
+					TS:     nowUnix,
+					Value:  float64(currNetIO.rxBytes-c.prevNetIO.rxBytes) / deltaSec,
+				})
+			}
+			if currNetIO.txBytes >= c.prevNetIO.txBytes {
+				c.emit(ctx, model.MetricSample{
+					Entity: "host",
+					Metric: "net_tx_bps",
+					TS:     nowUnix,
+					Value:  float64(currNetIO.txBytes-c.prevNetIO.txBytes) / deltaSec,
+				})
+			}
+			c.prevNetIO = currNetIO
+			c.prevNetTime = now
 		}
-		if currNetIO.txBytes >= c.prevNetIO.txBytes {
-			txBps := float64(currNetIO.txBytes-c.prevNetIO.txBytes) / deltaSec
-			c.emit(ctx, model.MetricSample{
-				Entity: "host",
-				Metric: "net_tx_bps",
-				TS:     nowUnix,
-				Value:  txBps,
-			})
-		}
-		c.prevNetIO = currNetIO
 	}
 
-	c.prevTime = now
 	return nil
 }
 
