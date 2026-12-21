@@ -537,15 +537,19 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 	}
 
 	// Determine start and end block indices to cover requested before/after window
+	targetBlock := blocks[targetBlockIdx]
 	startBlockIdx := targetBlockIdx
-	if targetRecIdx < before && targetBlockIdx > 0 {
-		startBlockIdx = targetBlockIdx - 1
+	beforeAvail := targetRecIdx
+	for startBlockIdx > 0 && beforeAvail < before {
+		startBlockIdx--
+		beforeAvail += int(blocks[startBlockIdx].RecordCount)
 	}
 
-	targetBlock := blocks[targetBlockIdx]
 	endBlockIdx := targetBlockIdx
-	if targetRecIdx+after >= int(targetBlock.RecordCount) && targetBlockIdx+1 < len(blocks) {
-		endBlockIdx = targetBlockIdx + 1
+	afterAvail := int(targetBlock.RecordCount) - 1 - targetRecIdx
+	for endBlockIdx+1 < len(blocks) && afterAvail < after {
+		endBlockIdx++
+		afterAvail += int(blocks[endBlockIdx].RecordCount)
 	}
 
 	chunkPath := filepath.Join(sourceDir, targetDate+".chunk")

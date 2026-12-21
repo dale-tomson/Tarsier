@@ -1275,3 +1275,96 @@ func TestLogQueryEngine_Search_PositionalZeroCursorSkipsRecord(t *testing.T) {
 		t.Fatalf("expected record at cursor position to be skipped, got %+v", res.Entries)
 	}
 }
+
+func TestLogQueryEngine_ReadContextLoadsMultipleBlocks(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceID := int64(44)
+	date := "2026-11-15"
+	base := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+
+	blocksEntries := make([][]model.LogEntry, 5)
+	for b := range blocksEntries {
+		for r := 0; r < 3; r++ {
+			global := b*3 + r
+			blocksEntries[b] = append(blocksEntries[b], model.LogEntry{
+				Timestamp: base.Add(time.Duration(global) * time.Second),
+				SourceID:  fmt.Sprintf("%d", sourceID),
+				Level:     model.LevelInfo,
+				Stream:    model.StreamStdout,
+				Message:   []byte(fmt.Sprintf("block-%d-rec-%d", b, r)),
+			})
+		}
+	}
+	encoded := encodeTestBlocks(t, blocksEntries)
+	srcDir := filepath.Join(tmpDir, fmt.Sprintf("%d", sourceID))
+	if err := os.MkdirAll(srcDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	var idxBytes []byte
+	var chunkBytes []byte
+	offsets := make([]int64, len(encoded))
+	for i, blk := range encoded {
+		offsets[i] = int64(len(chunkBytes))
+		meta := BlockMeta{
+			MinTS:         blocksEntries[i][0].Timestamp.UnixNano(),
+			MaxTS:         blocksEntries[i][2].Timestamp.UnixNano(),
+			MinLevel:      model.LevelInfo,
+			MaxLevel:      model.LevelInfo,
+			StreamMask:    1 << uint8(model.StreamStdout),
+			FileOffset:    offsets[i],
+			CompressedLen: uint32(len(blk)),
+			RecordCount:   3,
+		}
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, meta)
+		idxBytes = append(idxBytes, rec[:]...)
+		chunkBytes = append(chunkBytes, blk...)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, date+".chunk"), chunkBytes, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, date+".idx"), idxBytes, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{BaseDir: tmpDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recordID := func(block, rec int) string {
+		return fmt.Sprintf("%s:%d:%d", date, offsets[block], rec)
+	}
+
+	res, targetIdx, err := engine.ReadContext(context.Background(), sourceID, recordID(2, 1), 6, 6)
+	if err != nil {
+		t.Fatalf("ReadContext failed: %v", err)
+	}
+	if len(res) != 13 || targetIdx != 6 {
+		t.Fatalf("expected 13 records with target index 6, got %d/%d", len(res), targetIdx)
+	}
+	if res[targetIdx].ID != recordID(2, 1) {
+		t.Fatalf("target ID = %q, want %q", res[targetIdx].ID, recordID(2, 1))
+	}
+	wantFirst := "block-0-rec-1"
+	wantLast := "block-4-rec-1"
+	if res[0].Line != wantFirst || res[len(res)-1].Line != wantLast {
+		t.Fatalf("range mismatch: first=%q last=%q", res[0].Line, res[len(res)-1].Line)
+	}
+
+	startRes, startIdx, err := engine.ReadContext(context.Background(), sourceID, recordID(0, 0), 6, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(startRes) != 7 || startIdx != 0 || startRes[0].Line != "block-0-rec-0" {
+		t.Fatalf("start clamp mismatch: len=%d idx=%d first=%q", len(startRes), startIdx, startRes[0].Line)
+	}
+
+	endRes, endIdx, err := engine.ReadContext(context.Background(), sourceID, recordID(4, 2), 6, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(endRes) != 7 || endIdx != 6 || endRes[6].Line != "block-4-rec-2" {
+		t.Fatalf("end clamp mismatch: len=%d idx=%d last=%q", len(endRes), endIdx, endRes[len(endRes)-1].Line)
+	}
+}
