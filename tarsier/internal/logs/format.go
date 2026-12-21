@@ -35,6 +35,15 @@ const (
 
 	// MaxLineLength is the maximum allowed length of a single log line (64 KiB).
 	MaxLineLength = 65536
+
+	// MaxCompressedBlockLen is the maximum allowed compressed block frame size (1 MiB).
+	MaxCompressedBlockLen = 1 << 20
+
+	// MaxUncompressedBlockLen is the maximum allowed uncompressed block payload size (2 MiB).
+	MaxUncompressedBlockLen = 2 << 20
+
+	// MaxBlockRecordCount is the maximum allowed record count for an uncompressed block.
+	MaxBlockRecordCount = MaxUncompressedBlockLen / RecordHeaderSize
 )
 
 // BlockMeta stores summary metadata for a single compressed block written to disk.
@@ -55,12 +64,13 @@ type BlockMeta struct {
 
 // EncodeBlockHeader writes the 16-byte uncompressed block header into dst[:16].
 // Layout:
-//   [0:4]   Magic ("TRLB")
-//   [4]     Version (0x01)
-//   [5]     Flags (0x00)
-//   [6:8]   Reserved (0x0000)
-//   [8:12]  RecordCount (uint32, little-endian)
-//   [12:16] UncompressedLen (uint32, little-endian)
+//
+//	[0:4]   Magic ("TRLB")
+//	[4]     Version (0x01)
+//	[5]     Flags (0x00)
+//	[6:8]   Reserved (0x0000)
+//	[8:12]  RecordCount (uint32, little-endian)
+//	[12:16] UncompressedLen (uint32, little-endian)
 func EncodeBlockHeader(dst []byte, recordCount, uncompressedLen uint32) {
 	_ = dst[15] // bounds check elimination
 	copy(dst[0:4], BlockMagic[:])
@@ -90,13 +100,14 @@ func DecodeBlockHeader(src []byte) (recordCount, uncompressedLen uint32, err err
 
 // EncodeRecord appends a single log entry into dst, returning the modified slice.
 // Layout:
-//   [0:8]   TS (int64, little-endian, UTC nanoseconds)
-//   [8]     Level (uint8, 0..5)
-//   [9]     LevelSrc (uint8, 0..5)
-//   [10]    TSSrc (uint8, 0..3)
-//   [11]    Stream (uint8, 0..2)
-//   [12:16] LineLen (uint32, little-endian)
-//   [16:..] LineBytes (LineLen bytes)
+//
+//	[0:8]   TS (int64, little-endian, UTC nanoseconds)
+//	[8]     Level (uint8, 0..5)
+//	[9]     LevelSrc (uint8, 0..5)
+//	[10]    TSSrc (uint8, 0..3)
+//	[11]    Stream (uint8, 0..2)
+//	[12:16] LineLen (uint32, little-endian)
+//	[16:..] LineBytes (LineLen bytes)
 func EncodeRecord(dst []byte, entry model.LogEntry) []byte {
 	lineBytes := entry.Message
 	if len(lineBytes) == 0 && len(entry.Raw) > 0 {
@@ -174,7 +185,11 @@ func DecodeBlock(raw []byte, sourceID string) ([]model.LogEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uint32(len(raw)) < uncompressedLen {
+	if uncompressedLen < BlockHeaderSize || uncompressedLen > MaxUncompressedBlockLen || len(raw) < int(uncompressedLen) {
+		return nil, ErrCorruptBlock
+	}
+	maxPossibleRecords := (uncompressedLen - BlockHeaderSize) / RecordHeaderSize
+	if recordCount > MaxBlockRecordCount || recordCount > maxPossibleRecords {
 		return nil, ErrCorruptBlock
 	}
 

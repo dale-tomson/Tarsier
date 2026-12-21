@@ -87,7 +87,10 @@ func NewLogQueryEngine(cfg LogQueryEngineConfig) (*LogQueryEngine, error) {
 		cfg.IndexReader = NewIndexReader(cfg.BaseDir)
 	}
 
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxWindow(1<<20))
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderMaxWindow(1<<20),
+		zstd.WithDecoderMaxMemory(4<<20),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create zstd decoder: %w", err)
 	}
@@ -274,6 +277,9 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		}
 
 		// Read compressed block frame
+		if cand.Meta.CompressedLen == 0 || cand.Meta.CompressedLen > MaxCompressedBlockLen {
+			continue
+		}
 		compLen := int(cand.Meta.CompressedLen)
 		if cap(compBuf) < compLen {
 			compBuf = make([]byte, compLen+4096)
@@ -287,7 +293,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 		// Decompress block
 		decompBytes, decErr := e.dec.DecodeAll(frameBytes, rawBuf[:0])
-		if decErr != nil {
+		if decErr != nil || len(decompBytes) > MaxUncompressedBlockLen {
 			continue
 		}
 
@@ -514,6 +520,9 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 
 	for bIdx := startBlockIdx; bIdx <= endBlockIdx; bIdx++ {
 		blk := blocks[bIdx]
+		if blk.CompressedLen == 0 || blk.CompressedLen > MaxCompressedBlockLen {
+			return nil, 0, ErrCorruptBlock
+		}
 		frameBytes := make([]byte, blk.CompressedLen)
 		if _, rErr := fChunk.ReadAt(frameBytes, blk.FileOffset); rErr != nil {
 			return nil, 0, rErr
@@ -522,6 +531,9 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 		rawBytes, decErr := e.dec.DecodeAll(frameBytes, nil)
 		if decErr != nil {
 			return nil, 0, decErr
+		}
+		if len(rawBytes) > MaxUncompressedBlockLen {
+			return nil, 0, ErrCorruptBlock
 		}
 
 		entries, dErr := DecodeBlock(rawBytes, strconv.FormatInt(sourceID, 10))
@@ -576,7 +588,11 @@ func parseBlockRecordViews(raw []byte) ([]recordView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uint32(len(raw)) < uncompressedLen {
+	if uncompressedLen < BlockHeaderSize || uncompressedLen > MaxUncompressedBlockLen || len(raw) < int(uncompressedLen) {
+		return nil, ErrCorruptBlock
+	}
+	maxPossibleRecords := (uncompressedLen - BlockHeaderSize) / RecordHeaderSize
+	if recordCount > MaxBlockRecordCount || recordCount > maxPossibleRecords {
 		return nil, ErrCorruptBlock
 	}
 

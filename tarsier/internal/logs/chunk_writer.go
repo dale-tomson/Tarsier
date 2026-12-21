@@ -81,6 +81,9 @@ func NewChunkWriterManager(cfg ChunkWriterConfig) (*ChunkWriterManager, error) {
 	if cfg.BlockTargetBytes <= 0 {
 		cfg.BlockTargetBytes = DefaultBlockTargetBytes
 	}
+	if cfg.BlockTargetBytes > MaxUncompressedBlockLen-BlockHeaderSize {
+		cfg.BlockTargetBytes = MaxUncompressedBlockLen - BlockHeaderSize
+	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = DefaultFlushInterval
 	}

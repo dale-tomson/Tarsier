@@ -30,15 +30,16 @@ var (
 
 // MarshalIndexRecord writes m into dst in little-endian binary format with 0 heap allocations.
 // Layout (36 bytes):
-//   [0:8]   MinTS (int64, little-endian)
-//   [8:16]  MaxTS (int64, little-endian)
-//   [16]    MinLevel (uint8)
-//   [17]    MaxLevel (uint8)
-//   [18]    StreamMask (uint8)
-//   [19]    Flags (uint8, reserved 0x00)
-//   [20:28] FileOffset (int64, little-endian)
-//   [28:32] CompressedLen (uint32, little-endian)
-//   [32:36] RecordCount (uint32, little-endian)
+//
+//	[0:8]   MinTS (int64, little-endian)
+//	[8:16]  MaxTS (int64, little-endian)
+//	[16]    MinLevel (uint8)
+//	[17]    MaxLevel (uint8)
+//	[18]    StreamMask (uint8)
+//	[19]    Flags (uint8, reserved 0x00)
+//	[20:28] FileOffset (int64, little-endian)
+//	[28:32] CompressedLen (uint32, little-endian)
+//	[32:36] RecordCount (uint32, little-endian)
 func MarshalIndexRecord(dst *[IndexRecordSize]byte, m BlockMeta) {
 	binary.LittleEndian.PutUint64(dst[0:8], uint64(m.MinTS))
 	binary.LittleEndian.PutUint64(dst[8:16], uint64(m.MaxTS))
@@ -440,7 +441,10 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 			return fmt.Errorf("read chunk file: %w", err)
 		}
 
-		dec, err := zstd.NewReader(nil)
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderMaxWindow(1<<20),
+			zstd.WithDecoderMaxMemory(4<<20),
+		)
 		if err != nil {
 			return fmt.Errorf("create zstd reader: %w", err)
 		}
@@ -469,7 +473,7 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 
 			compressedFrame := frameData[:frameLen]
 			rawBytes, decErr := dec.DecodeAll(compressedFrame, nil)
-			if decErr != nil {
+			if decErr != nil || len(rawBytes) > MaxUncompressedBlockLen {
 				break
 			}
 
