@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1366,5 +1367,105 @@ func TestLogQueryEngine_ReadContextLoadsMultipleBlocks(t *testing.T) {
 	}
 	if len(endRes) != 7 || endIdx != 6 || endRes[6].Line != "block-4-rec-2" {
 		t.Fatalf("end clamp mismatch: len=%d idx=%d last=%q", len(endRes), endIdx, endRes[len(endRes)-1].Line)
+	}
+}
+
+func TestReadContext_MemEpochIDs(t *testing.T) {
+	cache := NewTailCache(1, 50)
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	var target TailEntry
+	for i := 1; i <= 10; i++ {
+		te := cache.Push(model.LogEntry{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			SourceID:  "1",
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("mem line %d", i)),
+		})
+		if i == 5 {
+			target = te
+		}
+	}
+	if target.Epoch == 0 {
+		t.Fatal("expected non-zero ring epoch")
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   t.TempDir(),
+		TailCache: cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	searchRes, err := engine.Search(context.Background(), LogQuery{SourceID: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(searchRes.Entries) == 0 {
+		t.Fatal("expected cached search results")
+	}
+	wantID := fmt.Sprintf("mem:%d:%d", target.Epoch, target.Seq)
+	foundTarget := false
+	for _, ent := range searchRes.Entries {
+		if !strings.HasPrefix(ent.ID, fmt.Sprintf("mem:%d:", target.Epoch)) {
+			t.Fatalf("unexpected mem ID shape %q", ent.ID)
+		}
+		if ent.ID == wantID {
+			foundTarget = true
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("search results missing target ID %q", wantID)
+	}
+
+	records, idx, err := engine.ReadContext(context.Background(), 1, wantID, 2, 2)
+	if err != nil {
+		t.Fatalf("ReadContext current ID failed: %v", err)
+	}
+	if len(records) != 5 || idx != 2 || records[idx].ID != wantID {
+		t.Fatalf("unexpected context: len=%d idx=%d target=%q", len(records), idx, records[idx].ID)
+	}
+
+	// Evict source 1 by adding source 2, then recreate source 1 with a new epoch.
+	time.Sleep(2 * time.Millisecond)
+	cache.Push(model.LogEntry{
+		Timestamp: base,
+		SourceID:  "2",
+		Message:   []byte("evictor"),
+	})
+	if cache.BufferedLines(1) != 0 {
+		t.Fatal("expected source 1 ring to be evicted")
+	}
+	recreated := cache.Push(model.LogEntry{
+		Timestamp: base.Add(20 * time.Second),
+		SourceID:  "1",
+		Message:   []byte("new episode"),
+	})
+	newID := fmt.Sprintf("mem:%d:%d", recreated.Epoch, recreated.Seq)
+	if recreated.Epoch == target.Epoch {
+		t.Fatalf("expected new ring epoch, still %d", recreated.Epoch)
+	}
+	if _, _, err := engine.ReadContext(context.Background(), 1, wantID, 2, 2); !errors.Is(err, ErrRecordNotFound) {
+		t.Fatalf("stale epoch ID error = %v, want ErrRecordNotFound", err)
+	}
+	if _, idx, err := engine.ReadContext(context.Background(), 1, newID, 0, 0); err != nil || idx != 0 {
+		t.Fatalf("new episode ID lookup failed: idx=%d err=%v", idx, err)
+	}
+
+	for _, malformed := range []string{"mem:5", "mem:", "mem:abc:1", "mem:1:xyz", "mem:1:2:3"} {
+		if _, _, err := engine.ReadContext(context.Background(), 1, malformed, 0, 0); !errors.Is(err, ErrRecordNotFound) {
+			t.Fatalf("malformed %q error = %v, want ErrRecordNotFound", malformed, err)
+		}
+	}
+}
+
+func TestEncodeRecordCursor_MemSeqFromLastSegment(t *testing.T) {
+	for _, id := range []string{"mem:42", "mem:987654:42"} {
+		cur := encodeRecordCursor(LogRecord{ID: id, TS: 12345})
+		ts, tie, isMem, err := DecodeCursor(cur)
+		if err != nil || ts != 12345 || tie != 42 || !isMem {
+			t.Fatalf("id %q: ts=%d tie=%d isMem=%v err=%v", id, ts, tie, isMem, err)
+		}
 	}
 }

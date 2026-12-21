@@ -29,8 +29,26 @@ const (
 	MaxTailLimit = 1000
 )
 
+var (
+	ringEpochSeed = uint64(time.Now().UnixNano())
+	ringEpochSeq  atomic.Uint64
+)
+
+// nextRingEpoch allocates a process-unique ring epoch that changes across restarts.
+func nextRingEpoch() uint64 {
+	x := ringEpochSeed + ringEpochSeq.Add(1)*0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x ^= x >> 31
+	if x == 0 {
+		return 1
+	}
+	return x
+}
+
 // TailEntry represents a single stored log record in the in-memory ring buffer.
 type TailEntry struct {
+	Epoch    uint64 // Ring epoch allocated for the source episode
 	Seq      uint64 // Monotonically increasing per-source sequence ID
 	SourceID int64
 	TS       int64                 // Normalized UTC nanoseconds
@@ -44,6 +62,7 @@ type TailEntry struct {
 // SourceTailRing is a fixed-capacity thread-safe circular buffer for a single log source.
 type SourceTailRing struct {
 	mu         sync.RWMutex
+	epoch      uint64
 	sourceID   int64
 	capacity   int
 	entries    []TailEntry
@@ -59,6 +78,7 @@ func newSourceTailRing(sourceID int64, capacity int) *SourceTailRing {
 	}
 
 	return &SourceTailRing{
+		epoch:      nextRingEpoch(),
 		sourceID:   sourceID,
 		capacity:   capacity,
 		entries:    make([]TailEntry, capacity),
@@ -86,6 +106,7 @@ func (r *SourceTailRing) Push(entry model.LogEntry) TailEntry {
 	r.nextSeq++
 
 	te := TailEntry{
+		Epoch:    r.epoch,
 		Seq:      seq,
 		SourceID: r.sourceID,
 		TS:       ts,
@@ -408,6 +429,24 @@ func (c *TailCache) QueryContext(sourceID int64, targetTS int64, targetSeq uint6
 
 	ring.mu.RLock()
 	defer ring.mu.RUnlock()
+	return ring.queryContextLocked(targetTS, targetSeq, before, after)
+}
+
+// QueryContextEpoch resolves context only against the source ring with the exact epoch.
+func (c *TailCache) QueryContextEpoch(sourceID int64, epoch uint64, targetTS int64, targetSeq uint64, before, after int) ([]TailEntry, bool) {
+	c.mu.RLock()
+	ring := c.rings[sourceID]
+	c.mu.RUnlock()
+
+	if ring == nil || ring.epoch != epoch {
+		return nil, false
+	}
+
+	ring.mu.RLock()
+	defer ring.mu.RUnlock()
+	if ring.epoch != epoch {
+		return nil, false
+	}
 	return ring.queryContextLocked(targetTS, targetSeq, before, after)
 }
 

@@ -172,7 +172,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 		for _, te := range tailRes.Entries {
 			results = append(results, LogRecord{
-				ID:       fmt.Sprintf("mem:%d", te.Seq),
+				ID:       fmt.Sprintf("mem:%d:%d", te.Epoch, te.Seq),
 				SourceID: te.SourceID,
 				TS:       te.TS,
 				TSSrc:    te.TSSrc,
@@ -187,7 +187,10 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		if len(results) > limit {
 			trimmed := results[:limit]
 			last := trimmed[len(trimmed)-1]
-			seq, _ := strconv.ParseUint(last.ID[4:], 10, 64)
+			seq := uint64(0)
+			if colon := strings.LastIndexByte(last.ID, ':'); colon >= 0 {
+				seq, _ = strconv.ParseUint(last.ID[colon+1:], 10, 64)
+			}
 			return LogQueryResult{
 				Entries:       trimmed,
 				NextCursor:    EncodeCursor(last.TS, seq, true),
@@ -458,35 +461,40 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 		after = 100
 	}
 
-	// 1. If in-memory locator "mem:<seq>"
+	// 1. If in-memory locator "mem:<epoch>:<seq>"
 	if strings.HasPrefix(recordID, "mem:") {
-		seqStr := recordID[4:]
-		seq, err := strconv.ParseUint(seqStr, 10, 64)
-		if err == nil && e.tailCache != nil {
-			tailEntries, found := e.tailCache.QueryContext(sourceID, 0, seq, before, after)
-			if found {
-				records := make([]LogRecord, len(tailEntries))
-				targetIdx := -1
-				for i, te := range tailEntries {
-					records[i] = LogRecord{
-						ID:       fmt.Sprintf("mem:%d", te.Seq),
-						SourceID: te.SourceID,
-						TS:       te.TS,
-						TSSrc:    te.TSSrc,
-						Level:    te.Level,
-						LevelSrc: te.LevelSrc,
-						Stream:   te.Stream,
-						Line:     te.Line,
-					}
-					if te.Seq == seq {
-						targetIdx = i
-					}
-				}
-				if targetIdx >= 0 {
-					return records, targetIdx, nil
-				}
+		if e.tailCache == nil {
+			return nil, 0, ErrRecordNotFound
+		}
+		epoch, seq, ok := parseMemRecordID(recordID)
+		if !ok {
+			return nil, 0, ErrRecordNotFound
+		}
+		tailEntries, found := e.tailCache.QueryContextEpoch(sourceID, epoch, 0, seq, before, after)
+		if !found {
+			return nil, 0, ErrRecordNotFound
+		}
+		records := make([]LogRecord, len(tailEntries))
+		targetIdx := -1
+		for i, te := range tailEntries {
+			records[i] = LogRecord{
+				ID:       fmt.Sprintf("mem:%d:%d", te.Epoch, te.Seq),
+				SourceID: te.SourceID,
+				TS:       te.TS,
+				TSSrc:    te.TSSrc,
+				Level:    te.Level,
+				LevelSrc: te.LevelSrc,
+				Stream:   te.Stream,
+				Line:     te.Line,
+			}
+			if te.Seq == seq {
+				targetIdx = i
 			}
 		}
+		if targetIdx >= 0 {
+			return records, targetIdx, nil
+		}
+		return nil, 0, ErrRecordNotFound
 	}
 
 	// 2. Disk locator "<date>:<blockOffset>:<recIdx>"
@@ -819,9 +827,29 @@ func toLowerASCII(b []byte) []byte {
 	return out
 }
 
+func parseMemRecordID(id string) (epoch uint64, seq uint64, ok bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 || parts[0] != "mem" {
+		return 0, 0, false
+	}
+	epoch, err := strconv.ParseUint(parts[1], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	seq, err = strconv.ParseUint(parts[2], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return epoch, seq, true
+}
+
 func encodeRecordCursor(rec LogRecord) string {
 	if strings.HasPrefix(rec.ID, "mem:") {
-		seq, _ := strconv.ParseUint(rec.ID[4:], 10, 64)
+		seqStr := rec.ID
+		if colon := strings.LastIndexByte(rec.ID, ':'); colon >= 0 {
+			seqStr = rec.ID[colon+1:]
+		}
+		seq, _ := strconv.ParseUint(seqStr, 10, 64)
 		return EncodeCursor(rec.TS, seq, true)
 	}
 	parts := strings.Split(rec.ID, ":")
