@@ -134,6 +134,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 	cursorTS := q.CursorTS
 	cursorTie := q.CursorTie
 	isMemCursor := false
+	keysetCursor := q.Cursor != "" || q.CursorTS != 0 || q.CursorTie != 0
 	var posCursor parsedCursor
 
 	if q.Cursor != "" {
@@ -143,10 +144,12 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		}
 		if pc.positional {
 			posCursor = pc
+			keysetCursor = false
 		} else {
 			cursorTS = pc.ts
 			cursorTie = pc.tie
 			isMemCursor = pc.isMem
+			keysetCursor = true
 		}
 	}
 
@@ -163,6 +166,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			ToTS:      q.ToTS,
 			BeforeTS:  cursorTS,
 			BeforeSeq: cursorTie,
+			HasBefore: keysetCursor,
 			Limit:     limit + 1, // Read 1 extra to check HasMore
 		})
 
@@ -223,6 +227,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		cursorTS = lastMem.TS
 		cursorTie = 0
 		isMemCursor = true
+		keysetCursor = true
 	}
 
 	var streamMask uint8
@@ -318,7 +323,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 				if cand.Date == posCursor.date && cand.Meta.FileOffset == posCursor.offset && rec.recIdx >= posCursor.recIdx {
 					continue
 				}
-			} else if cursorTS > 0 || cursorTie > 0 {
+			} else if keysetCursor {
 				recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
 				if isMemCursor {
 					if rec.ts >= cursorTS {

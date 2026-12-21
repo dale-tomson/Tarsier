@@ -1068,3 +1068,204 @@ func TestLogQueryEngine_Search_PositionalCursorSkipsSameTimestampDuplicates(t *t
 		}
 	}
 }
+
+func TestLogQueryEngine_Search_ZeroTimestampMemCursorUsesSequence(t *testing.T) {
+	cache := NewTailCache(10, 100)
+	base := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	for i := 1; i <= 10; i++ {
+		cache.Push(model.LogEntry{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			SourceID:  "1",
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte(fmt.Sprintf("line %d", i)),
+		})
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   t.TempDir(),
+		TailCache: cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := engine.Search(context.Background(), LogQuery{
+		SourceID: 1,
+		Cursor:   EncodeCursor(0, 5, true),
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	want := []string{"line 4", "line 3", "line 2", "line 1"}
+	if len(res.Entries) != len(want) {
+		t.Fatalf("got %d entries, want %d: %+v", len(res.Entries), len(want), res.Entries)
+	}
+	for i := range want {
+		if res.Entries[i].Line != want[i] {
+			t.Fatalf("entry %d: got %q, want %q", i, res.Entries[i].Line, want[i])
+		}
+	}
+
+	direct := cache.QueryTail(TailQuery{
+		SourceID:  1,
+		HasBefore: true,
+		BeforeSeq: 5,
+		Limit:     10,
+	})
+	if len(direct.Entries) != len(want) {
+		t.Fatalf("direct query got %d entries, want %d", len(direct.Entries), len(want))
+	}
+}
+
+func TestLogQueryEngine_Search_ZeroCursorDoesNotRepeatFirstPage(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceID := int64(31)
+	date := "2026-11-15"
+	base := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+
+	cache := NewTailCache(10, 100)
+	entry := model.LogEntry{
+		Timestamp: base,
+		SourceID:  fmt.Sprintf("%d", sourceID),
+		Level:     model.LevelInfo,
+		Stream:    model.StreamStdout,
+		Message:   []byte("cached line"),
+	}
+	cache.Push(entry)
+
+	blocks := encodeTestBlocks(t, [][]model.LogEntry{{
+		{
+			Timestamp: base,
+			SourceID:  fmt.Sprintf("%d", sourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte("disk line"),
+		},
+	}})
+	dir := filepath.Join(tmpDir, "31")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	meta := BlockMeta{
+		MinTS:         base.UnixNano(),
+		MaxTS:         base.UnixNano(),
+		MinLevel:      model.LevelInfo,
+		MaxLevel:      model.LevelInfo,
+		StreamMask:    1 << uint8(model.StreamStdout),
+		CompressedLen: uint32(len(blocks[0])),
+		RecordCount:   1,
+	}
+	var rec [IndexRecordSize]byte
+	MarshalIndexRecord(&rec, meta)
+	if err := os.WriteFile(filepath.Join(dir, date+".idx"), rec[:], 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, date+".chunk"), blocks[0], 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{
+		BaseDir:   tmpDir,
+		TailCache: cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := engine.Search(context.Background(), LogQuery{SourceID: sourceID, Limit: 10})
+	if err != nil {
+		t.Fatalf("page1 failed: %v", err)
+	}
+	if len(page1.Entries) == 0 {
+		t.Fatal("expected page1 to return entries")
+	}
+
+	legacyDiskZero := base64.RawURLEncoding.EncodeToString([]byte("d:0:0"))
+	for _, tc := range []struct {
+		name   string
+		cursor string
+	}{
+		{name: "mem zero cursor", cursor: EncodeCursor(0, 0, true)},
+		{name: "legacy disk zero cursor", cursor: legacyDiskZero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := engine.Search(context.Background(), LogQuery{
+				SourceID: sourceID,
+				Cursor:   tc.cursor,
+				Limit:    10,
+			})
+			if err != nil {
+				t.Fatalf("search failed: %v", err)
+			}
+			if len(res.Entries) != 0 {
+				t.Fatalf("expected no entries, got %+v", res.Entries)
+			}
+		})
+	}
+
+	direct := cache.QueryTail(TailQuery{
+		SourceID:  sourceID,
+		HasBefore: true,
+		Limit:     10,
+	})
+	if len(direct.Entries) != 0 || direct.HasMoreOlder {
+		t.Fatalf("zero memory cursor direct query: entries=%+v hasMoreOlder=%v", direct.Entries, direct.HasMoreOlder)
+	}
+}
+
+func TestLogQueryEngine_Search_PositionalZeroCursorSkipsRecord(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceID := int64(32)
+	date := "1970-01-01"
+	base := time.Unix(0, 0).UTC()
+
+	blocks := encodeTestBlocks(t, [][]model.LogEntry{{
+		{
+			Timestamp: base,
+			SourceID:  fmt.Sprintf("%d", sourceID),
+			Level:     model.LevelInfo,
+			Stream:    model.StreamStdout,
+			Message:   []byte("epoch record"),
+		},
+	}})
+	dir := filepath.Join(tmpDir, "32")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	meta := BlockMeta{
+		MinTS:         base.UnixNano(),
+		MaxTS:         base.UnixNano(),
+		MinLevel:      model.LevelInfo,
+		MaxLevel:      model.LevelInfo,
+		StreamMask:    1 << uint8(model.StreamStdout),
+		CompressedLen: uint32(len(blocks[0])),
+		RecordCount:   1,
+	}
+	var rec [IndexRecordSize]byte
+	MarshalIndexRecord(&rec, meta)
+	if err := os.WriteFile(filepath.Join(dir, date+".idx"), rec[:], 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, date+".chunk"), blocks[0], 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewLogQueryEngine(LogQueryEngineConfig{BaseDir: tmpDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := engine.Search(context.Background(), LogQuery{
+		SourceID: sourceID,
+		Cursor:   EncodeDiskCursor(date, 0, 0),
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if len(res.Entries) != 0 {
+		t.Fatalf("expected record at cursor position to be skipped, got %+v", res.Entries)
+	}
+}

@@ -31,7 +31,7 @@ const (
 
 // TailEntry represents a single stored log record in the in-memory ring buffer.
 type TailEntry struct {
-	Seq      uint64                // Monotonically increasing per-source sequence ID
+	Seq      uint64 // Monotonically increasing per-source sequence ID
 	SourceID int64
 	TS       int64                 // Normalized UTC nanoseconds
 	TSSrc    model.TimestampSource // 0..3
@@ -129,7 +129,8 @@ type TailQuery struct {
 	ToTS      int64        // 0 = unbounded
 	BeforeTS  int64        // Keyset pagination cursor: return entries strictly older than (BeforeTS, BeforeSeq)
 	BeforeSeq uint64
-	Limit     int // Default 200, clamped to 1..1000
+	HasBefore bool // True when a pagination cursor is active, even if BeforeTS and BeforeSeq are zero
+	Limit     int  // Default 200, clamped to 1..1000
 }
 
 // TailResult encapsulates the results of QueryTail.
@@ -159,6 +160,15 @@ func (r *SourceTailRing) queryTailLocked(q TailQuery) TailResult {
 	oldestIdx := (r.head - r.count + r.capacity) % r.capacity
 	oldestBuffered := r.entries[oldestIdx].TS
 
+	hasBefore := q.HasBefore || q.BeforeTS > 0 || q.BeforeSeq > 0
+	if hasBefore && q.BeforeTS == 0 && q.BeforeSeq == 0 {
+		return TailResult{
+			Entries:        nil,
+			HasMoreOlder:   false,
+			OldestBuffered: oldestBuffered,
+		}
+	}
+
 	out := make([]TailEntry, 0, min(limit, r.count))
 	hitLimit := false
 	remainingMatches := false
@@ -168,16 +178,13 @@ func (r *SourceTailRing) queryTailLocked(q TailQuery) TailResult {
 		idx := (r.head - 1 - k + r.capacity*2) % r.capacity
 		e := r.entries[idx]
 
-		// Keyset cursor filter: strictly older than (BeforeTS, BeforeSeq)
-		if q.BeforeTS > 0 || q.BeforeSeq > 0 {
-			if q.BeforeTS > 0 {
-				if e.TS > q.BeforeTS {
+		// Keyset cursor filter: sequence order matches ring order; use timestamp only when no sequence is set.
+		if hasBefore {
+			if q.BeforeSeq > 0 {
+				if e.Seq >= q.BeforeSeq {
 					continue
 				}
-				if e.TS == q.BeforeTS && q.BeforeSeq > 0 && e.Seq >= q.BeforeSeq {
-					continue
-				}
-			} else if q.BeforeSeq > 0 && e.Seq >= q.BeforeSeq {
+			} else if e.TS > q.BeforeTS {
 				continue
 			}
 		}
