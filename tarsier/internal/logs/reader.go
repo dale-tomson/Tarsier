@@ -219,15 +219,17 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 	// Effective ToTS for disk query
 	effectiveToTS := q.ToTS
-	if len(results) > 0 {
-		lastMem := results[len(results)-1]
-		if effectiveToTS == 0 || lastMem.TS < effectiveToTS {
-			effectiveToTS = lastMem.TS
+	seamActive := len(results) > 0
+	var seamTS int64
+	var seamCounts map[tailLineKey]int
+	if seamActive {
+		seamTS = results[len(results)-1].TS
+		if effectiveToTS == 0 || seamTS < effectiveToTS {
+			effectiveToTS = seamTS
 		}
-		cursorTS = lastMem.TS
-		cursorTie = 0
-		isMemCursor = true
-		keysetCursor = true
+		if e.tailCache != nil {
+			seamCounts = e.tailCache.snapshotAtTS(q.SourceID, seamTS)
+		}
 	}
 
 	var streamMask uint8
@@ -323,7 +325,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 				if cand.Date == posCursor.date && cand.Meta.FileOffset == posCursor.offset && rec.recIdx >= posCursor.recIdx {
 					continue
 				}
-			} else if keysetCursor {
+			} else if !seamActive && keysetCursor {
 				recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
 				if isMemCursor {
 					if rec.ts >= cursorTS {
@@ -346,6 +348,9 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			if q.ToTS > 0 && rec.ts > q.ToTS {
 				continue
 			}
+			if seamActive && rec.ts > seamTS {
+				continue
+			}
 
 			// Level filter
 			if q.MinLevel > 0 && rec.level < q.MinLevel {
@@ -360,6 +365,19 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			// Query matcher
 			if !matcher.Match(rec.lineBytes) {
 				continue
+			}
+
+			// Remove disk duplicates of every cache-resident line at the seam timestamp.
+			if seamActive && rec.ts == seamTS {
+				key := tailLineKey{level: rec.level, stream: rec.stream, line: string(rec.lineBytes)}
+				if count := seamCounts[key]; count > 0 {
+					if count == 1 {
+						delete(seamCounts, key)
+					} else {
+						seamCounts[key] = count - 1
+					}
+					continue
+				}
 			}
 
 			// Record passes all filters

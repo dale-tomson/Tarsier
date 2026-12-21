@@ -120,6 +120,43 @@ func (r *SourceTailRing) Count() int {
 	return r.count
 }
 
+// tailLineKey identifies a log line together with its level and stream for seam deduplication.
+type tailLineKey struct {
+	level  model.Level
+	stream model.Stream
+	line   string
+}
+
+// snapshotAtTSLocked counts cached entries at ts by (level, stream, line) while holding ring.mu.
+func (r *SourceTailRing) snapshotAtTSLocked(ts int64) map[tailLineKey]int {
+	counts := make(map[tailLineKey]int)
+	for k := 0; k < r.count; k++ {
+		idx := (r.head - r.count + k + r.capacity*2) % r.capacity
+		e := r.entries[idx]
+		if e.TS == ts {
+			counts[tailLineKey{level: e.Level, stream: e.Stream, line: e.Line}]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	return counts
+}
+
+// snapshotAtTS returns a bounded multiset snapshot of cached entries at ts for sourceID.
+func (c *TailCache) snapshotAtTS(sourceID int64, ts int64) map[tailLineKey]int {
+	c.mu.RLock()
+	ring := c.rings[sourceID]
+	c.mu.RUnlock()
+	if ring == nil {
+		return nil
+	}
+
+	ring.mu.RLock()
+	defer ring.mu.RUnlock()
+	return ring.snapshotAtTSLocked(ts)
+}
+
 // TailQuery specifies filtering and cursor pagination options for hot tail reading.
 type TailQuery struct {
 	SourceID  int64
