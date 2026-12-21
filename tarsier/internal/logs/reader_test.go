@@ -25,6 +25,7 @@ func TestLogQueryEngine_HotCacheAndDiskSeamlessPagination(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 16 * 1024,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -140,6 +141,7 @@ func TestLogQueryEngine_FilteredKeywordAndRegexSearch(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 16 * 1024,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -260,6 +262,7 @@ func TestLogQueryEngine_ReadContextAcrossBlockBoundary(t *testing.T) {
 	// Small block target to force multiple blocks
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 1024,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -524,6 +527,7 @@ func TestLogQueryEngine_EmptyTailCacheFallsBackToDisk(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 1024,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -611,6 +615,7 @@ func TestLogQueryEngine_PartialTailCacheMergesWithDisk(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 1024,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -744,6 +749,7 @@ func BenchmarkLogQueryEngine_1HourSingleSourceScan(b *testing.B) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedDefault,

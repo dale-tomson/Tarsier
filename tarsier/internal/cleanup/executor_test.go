@@ -27,8 +27,10 @@ func TestExecutor_O1ChunkDeletionAndSizeCap(t *testing.T) {
 	idxMgr := logs.NewIndexManager(logsDir)
 	defer idxMgr.Close()
 
+	var currentNow time.Time
 	chunkCfg := logs.ChunkWriterConfig{
 		BaseDir:          logsDir,
+		Now:              func() time.Time { return currentNow },
 		BlockTargetBytes: 1024,
 		FlushInterval:    100 * time.Millisecond,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -54,6 +56,7 @@ func TestExecutor_O1ChunkDeletionAndSizeCap(t *testing.T) {
 	for sID := 1; sID <= 3; sID++ {
 		for _, dStr := range dates {
 			dTime, _ := time.Parse("2006-01-02", dStr)
+			currentNow = dTime.Add(12 * time.Hour)
 			for l := 0; l < 10; l++ {
 				_ = chunkMgr.Write(model.LogEntry{
 					Timestamp: dTime.Add(time.Duration(l) * time.Minute),

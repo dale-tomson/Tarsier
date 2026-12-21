@@ -21,6 +21,7 @@ func TestChunkWriter_50kMultiSourceStreamAndDecompress(t *testing.T) {
 
 	cfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    500 * time.Millisecond,
 		ZstdLevel:        zstd.SpeedDefault,
@@ -222,6 +223,7 @@ func TestChunkWriter_UTCDateBoundaryRollover(t *testing.T) {
 
 	cfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    1 * time.Second,
 		OnBlockFlushed: func(meta BlockMeta) {
@@ -317,6 +319,7 @@ func TestChunkWriter_IdleTimerAndGracefulShutdown(t *testing.T) {
 
 	cfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    100 * time.Millisecond,
 		OnBlockFlushed: func(meta BlockMeta) {
@@ -409,7 +412,10 @@ func TestChunkWriter_StorageCapCallbackOrErrorPropagation(t *testing.T) {
 func TestChunkWriterManager_ReleaseFile(t *testing.T) {
 	t.Run("active_open_file", func(t *testing.T) {
 		dir := t.TempDir()
-		mgr, err := NewChunkWriterManager(ChunkWriterConfig{BaseDir: dir})
+		mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+			BaseDir: dir,
+			Now:     func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -450,7 +456,10 @@ func TestChunkWriterManager_ReleaseFile(t *testing.T) {
 	})
 
 	t.Run("pending_buffer_same_date", func(t *testing.T) {
-		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{BaseDir: t.TempDir()})
+		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{
+			BaseDir: t.TempDir(),
+			Now:     func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
+		})
 		defer mgr.Close(context.Background())
 		ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
 		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("pending")})
@@ -463,7 +472,10 @@ func TestChunkWriterManager_ReleaseFile(t *testing.T) {
 	})
 
 	t.Run("pending_buffer_different_date", func(t *testing.T) {
-		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{BaseDir: t.TempDir()})
+		mgr, _ := NewChunkWriterManager(ChunkWriterConfig{
+			BaseDir: t.TempDir(),
+			Now:     func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
+		})
 		defer mgr.Close(context.Background())
 		ts := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
 		_ = mgr.Write(model.LogEntry{Timestamp: ts, SourceID: "7", Message: []byte("pending")})
@@ -481,6 +493,7 @@ func TestChunkWriterManager_SlowSteadySourceFlushesOnMaxAge(t *testing.T) {
 	flushed := make(chan BlockMeta, 10)
 	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
 		BaseDir:       dir,
+		Now:           func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		FlushInterval: 100 * time.Millisecond,
 		OnBlockFlushed: func(meta BlockMeta) {
 			flushed <- meta
@@ -541,4 +554,53 @@ func TestChunkWriterManager_FlushErrorsCounted(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected idle flush failure to increment FlushErrors")
+}
+
+func TestChunkWriter_OldTimestampUsesCurrentDayFile(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	mgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir: dir,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTS := time.Date(2010, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := mgr.Write(model.LogEntry{
+		Timestamp: oldTS,
+		SourceID:  "9",
+		Message:   []byte("old timestamp"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "9", "2026-12-19.chunk")); err != nil {
+		t.Fatalf("expected current day chunk file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "9", "2010-01-02.chunk")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected historical day chunk file: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "9", "2026-12-19.chunk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	block, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := DecodeBlock(block, "9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Timestamp.UnixNano() != oldTS.UnixNano() {
+		t.Fatalf("expected original timestamp preserved, got %+v", entries)
+	}
 }

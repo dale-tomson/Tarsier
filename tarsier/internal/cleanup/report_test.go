@@ -73,6 +73,7 @@ func TestReportBuilder_EndToEndAggregation(t *testing.T) {
 
 	chunkCfg := logs.ChunkWriterConfig{
 		BaseDir:          logsDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 1024, // Small blocks to force flushes
 		FlushInterval:    100 * time.Millisecond,
 		ZstdLevel:        zstd.SpeedFastest,

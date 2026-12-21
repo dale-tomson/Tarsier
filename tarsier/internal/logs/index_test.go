@@ -229,6 +229,7 @@ func TestIndexManager_CrashRecoveryAndTornTail(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 14, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,

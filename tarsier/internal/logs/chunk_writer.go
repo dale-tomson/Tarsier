@@ -36,6 +36,7 @@ type ChunkWriterConfig struct {
 	ZstdLevel        zstd.EncoderLevel
 	MaxOpenFiles     int
 	OnBlockFlushed   func(BlockMeta)
+	Now              func() time.Time
 }
 
 type sourceBuffer struct {
@@ -92,6 +93,9 @@ func NewChunkWriterManager(cfg ChunkWriterConfig) (*ChunkWriterManager, error) {
 	}
 	if cfg.ZstdLevel == 0 {
 		cfg.ZstdLevel = zstd.SpeedDefault
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 
 	enc, err := zstd.NewWriter(nil,
@@ -185,9 +189,10 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 
 	sourceID := parseSourceID(entry.SourceID)
 
+	ingestNow := m.cfg.Now().UTC()
 	ts := entry.Timestamp
 	if ts.IsZero() {
-		ts = time.Now().UTC()
+		ts = ingestNow
 		entry.Timestamp = ts
 	} else {
 		ts = ts.UTC()
@@ -195,7 +200,12 @@ func (m *ChunkWriterManager) Write(entry model.LogEntry) error {
 	}
 
 	entryTS := ts.UnixNano()
-	entryDate := ts.Format("2006-01-02")
+	ingestNowNS := ingestNow.UnixNano()
+	// shortcut: guarded entries keep their original TS inside the current-day file, so date-prefiltered queries cannot reach them by that TS.
+	entryDate := ingestNow.Format("2006-01-02")
+	if entryTS >= ingestNowNS-maxTimestampPastAge && entryTS <= ingestNowNS+maxTimestampFutureSkew {
+		entryDate = ts.Format("2006-01-02")
+	}
 
 	buf, exists := m.buffers[sourceID]
 	recordSize := RecordHeaderSize + len(entry.Message)
