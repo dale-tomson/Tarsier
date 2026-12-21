@@ -225,18 +225,6 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		streamMask = 1 << uint8(q.Stream)
 	}
 
-	candidates, err := e.indexReader.SearchBlocks(BlockQuery{
-		SourceID:   q.SourceID,
-		FromTS:     q.FromTS,
-		ToTS:       effectiveToTS,
-		MinLevel:   q.MinLevel,
-		StreamMask: streamMask,
-		Descending: true, // newest block first
-	})
-	if err != nil {
-		return LogQueryResult{}, fmt.Errorf("search blocks: %w", err)
-	}
-
 	scannedBlocks := 0
 	var currentChunkFile *os.File
 	var currentChunkDate string
@@ -254,9 +242,16 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 	compBuf := *compPtr
 	defer e.compPool.Put(compPtr)
 
-	for _, cand := range candidates {
+	iterErr := e.indexReader.IterBlocks(BlockQuery{
+		SourceID:   q.SourceID,
+		FromTS:     q.FromTS,
+		ToTS:       effectiveToTS,
+		MinLevel:   q.MinLevel,
+		StreamMask: streamMask,
+		Descending: true, // newest block first
+	}, func(cand CandidateBlock) (bool, error) {
 		if ctx.Err() != nil {
-			return LogQueryResult{}, ctx.Err()
+			return false, ctx.Err()
 		}
 
 		scannedBlocks++
@@ -270,7 +265,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			chunkPath := filepath.Join(e.baseDir, strconv.FormatInt(q.SourceID, 10), cand.Date+".chunk")
 			f, oErr := os.Open(chunkPath)
 			if oErr != nil {
-				continue
+				return true, nil
 			}
 			currentChunkFile = f
 			currentChunkDate = cand.Date
@@ -278,7 +273,7 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 		// Read compressed block frame
 		if cand.Meta.CompressedLen == 0 || cand.Meta.CompressedLen > MaxCompressedBlockLen {
-			continue
+			return true, nil
 		}
 		compLen := int(cand.Meta.CompressedLen)
 		if cap(compBuf) < compLen {
@@ -288,19 +283,19 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		frameBytes := compBuf[:compLen]
 
 		if _, rErr := currentChunkFile.ReadAt(frameBytes, cand.Meta.FileOffset); rErr != nil {
-			continue
+			return true, nil
 		}
 
 		// Decompress block
 		decompBytes, decErr := e.dec.DecodeAll(frameBytes, rawBuf[:0])
 		if decErr != nil || len(decompBytes) > MaxUncompressedBlockLen {
-			continue
+			return true, nil
 		}
 
 		// Parse records into slice of lightweight views
 		views, pErr := parseBlockRecordViews(decompBytes)
 		if pErr != nil {
-			continue
+			return true, nil
 		}
 
 		// Traverse records in reverse chronological order (newest -> oldest)
@@ -366,8 +361,15 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		}
 
 		if len(results) == limit+1 {
-			break
+			return false, nil
 		}
+		return true, nil
+	})
+	if iterErr != nil {
+		if errors.Is(iterErr, context.Canceled) || errors.Is(iterErr, context.DeadlineExceeded) {
+			return LogQueryResult{}, iterErr
+		}
+		return LogQueryResult{}, fmt.Errorf("search blocks: %w", iterErr)
 	}
 
 	hasMore := len(results) > limit

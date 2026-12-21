@@ -683,3 +683,100 @@ func TestIndexManager_AppendErrorsCounter(t *testing.T) {
 		t.Fatalf("AppendErrors: got %d, want 1", got)
 	}
 }
+
+func TestSearchBlocks_OutOfOrderBlockTimestamps(t *testing.T) {
+	tmp := t.TempDir()
+	sourceID := int64(55)
+	date := "2026-11-15"
+	base := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC).UnixNano()
+	dir := filepath.Join(tmp, "55")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	metas := []BlockMeta{
+		{MinTS: base + int64(100*time.Second), MaxTS: base + int64(200*time.Second), FileOffset: 0, CompressedLen: 100, RecordCount: 1},
+		{MinTS: base + int64(10*time.Second), MaxTS: base + int64(20*time.Second), FileOffset: 100, CompressedLen: 100, RecordCount: 1},
+		{MinTS: base + int64(30*time.Second), MaxTS: base + int64(40*time.Second), FileOffset: 200, CompressedLen: 100, RecordCount: 1},
+	}
+	data := make([]byte, len(metas)*IndexRecordSize)
+	for i, meta := range metas {
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, meta)
+		copy(data[i*IndexRecordSize:], rec[:])
+	}
+	if err := os.WriteFile(filepath.Join(dir, date+".idx"), data, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := NewIndexReader(tmp)
+	q := BlockQuery{
+		SourceID: sourceID,
+		FromTS:   base + int64(10*time.Second),
+		ToTS:     base + int64(45*time.Second),
+	}
+	res, err := reader.SearchBlocks(q)
+	if err != nil {
+		t.Fatalf("SearchBlocks failed: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("expected 2 matching blocks, got %d: %+v", len(res), res)
+	}
+	if res[0].Meta.FileOffset != 100 || res[1].Meta.FileOffset != 200 {
+		t.Fatalf("unexpected ascending offsets: %d, %d", res[0].Meta.FileOffset, res[1].Meta.FileOffset)
+	}
+
+	q.Descending = true
+	res, err = reader.SearchBlocks(q)
+	if err != nil {
+		t.Fatalf("SearchBlocks descending failed: %v", err)
+	}
+	if len(res) != 2 || res[0].Meta.FileOffset != 200 || res[1].Meta.FileOffset != 100 {
+		t.Fatalf("unexpected descending results: %+v", res)
+	}
+}
+
+func TestIndexReader_IterBlocks_StopsEarly(t *testing.T) {
+	tmp := t.TempDir()
+	sourceID := int64(66)
+	dir := filepath.Join(tmp, "66")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	for day := 13; day <= 15; day++ {
+		date := fmt.Sprintf("2026-11-%02d", day)
+		ts := time.Date(2026, 11, day, 12, 0, 0, 0, time.UTC).UnixNano()
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, BlockMeta{
+			MinTS: ts, MaxTS: ts, FileOffset: int64(day), CompressedLen: 100, RecordCount: 1,
+		})
+		if err := os.WriteFile(filepath.Join(dir, date+".idx"), rec[:], 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reader := NewIndexReader(tmp)
+	yielded := 0
+	var firstDate string
+	err := reader.IterBlocks(BlockQuery{
+		SourceID:   sourceID,
+		FromTS:     time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC).UnixNano(),
+		ToTS:       time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC).UnixNano(),
+		Descending: true,
+	}, func(cand CandidateBlock) (bool, error) {
+		yielded++
+		if firstDate == "" {
+			firstDate = cand.Date
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("IterBlocks failed: %v", err)
+	}
+	if yielded != 1 {
+		t.Fatalf("expected 1 yielded block, got %d", yielded)
+	}
+	if firstDate != "2026-11-15" {
+		t.Fatalf("expected newest date first, got %q", firstDate)
+	}
+}

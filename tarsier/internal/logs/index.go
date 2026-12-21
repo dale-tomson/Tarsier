@@ -250,18 +250,32 @@ func NewIndexReader(baseDir string) *IndexReader {
 	return &IndexReader{baseDir: baseDir}
 }
 
-// SearchBlocks evaluates q against all relevant .idx files for q.SourceID in O(log N) time per file.
+// SearchBlocks returns all matching candidate blocks for q.
 func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
+	var results []CandidateBlock
+	err := r.IterBlocks(q, func(cand CandidateBlock) (bool, error) {
+		results = append(results, cand)
+		return true, nil
+	})
+	return results, err
+}
+
+// IterBlocks scans matching .idx records linearly, newest-first when q.Descending is set,
+// invoking fn for each candidate block. It stops early when fn returns false.
+func (r *IndexReader) IterBlocks(q BlockQuery, fn func(CandidateBlock) (bool, error)) error {
+	if fn == nil {
+		return nil
+	}
+
 	sourceDir := filepath.Join(r.baseDir, strconv.FormatInt(q.SourceID, 10))
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
 
-	// 1. Discover and sort .idx files
 	var idxFiles []string
 	for _, entry := range entries {
 		name := entry.Name()
@@ -271,20 +285,12 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 	}
 	sort.Strings(idxFiles)
 
-	if len(idxFiles) == 0 {
-		return nil, nil
-	}
-
-	// Reverse file order if descending
 	if q.Descending {
 		for i, j := 0, len(idxFiles)-1; i < j; i, j = i+1, j-1 {
 			idxFiles[i], idxFiles[j] = idxFiles[j], idxFiles[i]
 		}
 	}
 
-	var results []CandidateBlock
-
-	// 2. Scan relevant .idx files
 	for _, fname := range idxFiles {
 		dateStr := fname[:len(fname)-4]
 
@@ -303,32 +309,18 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 		}
 
 		filePath := filepath.Join(sourceDir, fname)
-		data, err := os.ReadFile(filePath)
-		if err != nil || len(data) < IndexRecordSize {
+		data, readErr := os.ReadFile(filePath)
+		if readErr != nil || len(data) < IndexRecordSize {
 			continue
 		}
 
 		numRecords := len(data) / IndexRecordSize
-		if numRecords == 0 {
-			continue
+		start, end, step := 0, numRecords, 1
+		if q.Descending {
+			start, end, step = numRecords-1, -1, -1
 		}
 
-		// Binary search for lower bound where MaxTS >= q.FromTS
-		var startIdx int
-		if q.FromTS > 0 {
-			startIdx = sort.Search(numRecords, func(i int) bool {
-				offset := i * IndexRecordSize
-				recMaxTS := int64(binary.LittleEndian.Uint64(data[offset+8 : offset+16]))
-				return recMaxTS >= q.FromTS
-			})
-		} else {
-			startIdx = 0
-		}
-
-		var fileCandidates []CandidateBlock
-
-		// Linear scan from startIdx forward
-		for i := startIdx; i < numRecords; i++ {
+		for i := start; i != end; i += step {
 			offset := i * IndexRecordSize
 			meta, decErr := UnmarshalIndexRecord(data[offset : offset+IndexRecordSize])
 			if decErr != nil {
@@ -337,46 +329,30 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 			meta.SourceID = q.SourceID
 			meta.Date = dateStr
 
-			// If block start is well past query window, stop scanning this file
-			if q.ToTS > 0 && meta.MinTS > q.ToTS {
-				break
-			}
-
-			// Time window filter
 			if q.FromTS > 0 && meta.MaxTS < q.FromTS {
 				continue
 			}
 			if q.ToTS > 0 && meta.MinTS > q.ToTS {
 				continue
 			}
-
-			// Level pruning
 			if q.MinLevel > 0 && meta.MaxLevel < q.MinLevel {
 				continue
 			}
-
-			// Stream mask pruning
 			if q.StreamMask != 0 && (meta.StreamMask&q.StreamMask) == 0 {
 				continue
 			}
 
-			fileCandidates = append(fileCandidates, CandidateBlock{
-				Date: dateStr,
-				Meta: meta,
-			})
-		}
-
-		if q.Descending {
-			// Reverse within this file's candidates to maintain newest-first
-			for i, j := 0, len(fileCandidates)-1; i < j; i, j = i+1, j-1 {
-				fileCandidates[i], fileCandidates[j] = fileCandidates[j], fileCandidates[i]
+			cont, cbErr := fn(CandidateBlock{Date: dateStr, Meta: meta})
+			if cbErr != nil {
+				return cbErr
+			}
+			if !cont {
+				return nil
 			}
 		}
-
-		results = append(results, fileCandidates...)
 	}
 
-	return results, nil
+	return nil
 }
 
 // RepairIfNeeded fixes torn index tails and recovers unindexed .chunk blocks after an unclean shutdown.
