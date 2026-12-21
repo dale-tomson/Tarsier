@@ -1245,3 +1245,101 @@ func TestEnforceLogsSizeCap_ReleasesOpenChunkAndIdxHandles(t *testing.T) {
 		t.Fatalf("expected fresh idx file: %v", err)
 	}
 }
+
+func TestPruneMetrics_IncludesSample1d(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.Metrics.RW.ExecContext(ctx,
+		`INSERT INTO sample_1d (series_id, ts, avg, min, max, count) VALUES (1, 1000, 1, 1, 1, 1), (1, 5000, 1, 1, 1, 1)`); err != nil {
+		t.Fatalf("insert sample_1d: %v", err)
+	}
+
+	executor := NewRetentionExecutor(tmpDir, store.Metrics, store.Config, 5000, time.Millisecond)
+	pruned, err := executor.PruneMetrics(ctx, RetentionPlan{Rollup1dCutoff: 2000})
+	if err != nil {
+		t.Fatalf("PruneMetrics: %v", err)
+	}
+	if pruned != 1 {
+		t.Errorf("pruned = %d, want 1", pruned)
+	}
+
+	var remaining int
+	if err := store.Metrics.RO.QueryRowContext(ctx, "SELECT COUNT(*) FROM sample_1d;").Scan(&remaining); err != nil {
+		t.Fatalf("count sample_1d: %v", err)
+	}
+	if remaining != 1 {
+		t.Errorf("remaining sample_1d rows = %d, want 1", remaining)
+	}
+}
+
+func TestEnforceMetricsSizeCap(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.Metrics.RW.ExecContext(ctx, `INSERT INTO series (id, entity, metric) VALUES (1, 'host', 'cpu_pct');`); err != nil {
+		t.Fatalf("insert series: %v", err)
+	}
+	tx, err := store.Metrics.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO sample_raw (series_id, ts, v) VALUES (1, ?, 1.0);`)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	for i := 0; i < 3000; i++ {
+		if _, err := stmt.ExecContext(ctx, int64(1000+i)); err != nil {
+			t.Fatalf("insert raw %d: %v", i, err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	executor := NewRetentionExecutor(tmpDir, store.Metrics, store.Config, 200, time.Millisecond)
+	initialSize, err := executor.metricsLogicalSize(ctx)
+	if err != nil {
+		t.Fatalf("metricsLogicalSize: %v", err)
+	}
+	if initialSize <= 64*1024 {
+		t.Fatalf("expected initial size > 64KiB, got %d", initialSize)
+	}
+
+	pruned, err := executor.EnforceMetricsSizeCap(ctx, 64*1024)
+	if err != nil {
+		t.Fatalf("EnforceMetricsSizeCap: %v", err)
+	}
+	if pruned == 0 {
+		t.Fatalf("expected oldest rows to be pruned")
+	}
+
+	var remaining, minTS int64
+	if err := store.Metrics.RO.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(MIN(ts), 0) FROM sample_raw;").Scan(&remaining, &minTS); err != nil {
+		t.Fatalf("query sample_raw: %v", err)
+	}
+	if remaining == 3000 {
+		t.Errorf("expected some rows pruned, all remain")
+	}
+	if minTS != 0 && minTS <= 1000 {
+		t.Errorf("min remaining ts = %d, expected oldest rows pruned", minTS)
+	}
+	finalSize, err := executor.metricsLogicalSize(ctx)
+	if err != nil {
+		t.Fatalf("metricsLogicalSize after: %v", err)
+	}
+	if finalSize >= initialSize {
+		t.Errorf("expected logical size to shrink: initial=%d final=%d", initialSize, finalSize)
+	}
+}

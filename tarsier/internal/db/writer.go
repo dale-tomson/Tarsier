@@ -289,6 +289,7 @@ type BatchConfig struct {
 	FlushInterval time.Duration
 	QueueSize     int
 	OnError       func(err error)
+	OnFlush       func()
 }
 
 // BatchFlushFunc defines the batch write transaction executed by BatchWriter.
@@ -311,6 +312,7 @@ type BatchWriter[T any] struct {
 	maxBatchSize  int
 	flushInterval time.Duration
 	onError       func(err error)
+	onFlush       func()
 	mu            sync.RWMutex
 	closed        bool
 	dropped       atomic.Uint64
@@ -342,6 +344,7 @@ func NewBatchWriter[T any](w *Writer, cfg BatchConfig, flushFn BatchFlushFunc[T]
 		maxBatchSize:  maxBatch,
 		flushInterval: interval,
 		onError:       cfg.OnError,
+		onFlush:       cfg.OnFlush,
 	}
 
 	go bw.run()
@@ -435,6 +438,9 @@ func (bw *BatchWriter[T]) run() {
 				bw.onError(err)
 			}
 			return err
+		}
+		if bw.onFlush != nil {
+			bw.onFlush()
 		}
 		bw.flushed.Add(uint64(len(itemsToFlush)))
 		return nil

@@ -2,12 +2,15 @@ package host
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
@@ -39,6 +42,35 @@ var defaultExcludeFS = map[string]struct{}{
 
 // Regex for physical block devices in diskstats (whole disks, no partitions)
 var physicalDiskRe = regexp.MustCompile(`^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)$`)
+
+// Regex for logical volumes used only when no raw physical disk is present.
+var logicalDiskRe = regexp.MustCompile(`^(md[0-9]+|dm-[0-9]+)$`)
+
+// unescapeMountPath decodes 3-digit octal escapes (e.g. \040 for space) used by
+// Linux /proc/mountinfo and /proc/mounts.
+func unescapeMountPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+3 < len(s) &&
+			s[i+1] >= '0' && s[i+1] <= '7' &&
+			s[i+2] >= '0' && s[i+2] <= '7' &&
+			s[i+3] >= '0' && s[i+3] <= '7' {
+			v, err := strconv.ParseUint(s[i+1:i+4], 8, 8)
+			if err == nil {
+				b.WriteByte(byte(v))
+				i += 4
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
 
 type diskIOSnapshot struct {
 	readBytes  uint64
@@ -96,7 +128,7 @@ func parseMountinfo(path string, excludes map[string]struct{}) ([]string, error)
 		}
 
 		majorMinor := fields[2]
-		mountPoint := fields[4]
+		mountPoint := unescapeMountPath(fields[4])
 
 		// Find separator "-"
 		hyphenIdx := -1
@@ -155,7 +187,7 @@ func parseMounts(path string, excludes map[string]struct{}) ([]string, error) {
 		}
 
 		dev := fields[0]
-		mountPoint := fields[1]
+		mountPoint := unescapeMountPath(fields[1])
 		fsType := strings.ToLower(fields[2])
 
 		if mountPoint != "/" {
@@ -185,8 +217,55 @@ func parseMounts(path string, excludes map[string]struct{}) ([]string, error) {
 	return mounts, nil
 }
 
+// statfsTimeout bounds each statfs call so a hung network mount is skipped.
+var statfsTimeout = 2 * time.Second
+
+var (
+	statfsInFlightMu sync.Mutex
+	statfsInFlight   = make(map[string]struct{})
+)
+
+// statfsWithTimeout runs statfsFunc in a goroutine bounded by statfsTimeout and
+// skips paths that already have a hanging call in flight.
+func statfsWithTimeout(ctx context.Context, path string) (StatfsData, error) {
+	statfsInFlightMu.Lock()
+	if _, busy := statfsInFlight[path]; busy {
+		statfsInFlightMu.Unlock()
+		return StatfsData{}, fmt.Errorf("statfs %s already in flight", path)
+	}
+	statfsInFlight[path] = struct{}{}
+	statfsInFlightMu.Unlock()
+
+	type result struct {
+		data StatfsData
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer func() {
+			statfsInFlightMu.Lock()
+			delete(statfsInFlight, path)
+			statfsInFlightMu.Unlock()
+		}()
+		data, err := statfsFunc(path)
+		ch <- result{data: data, err: err}
+	}()
+
+	timer := time.NewTimer(statfsTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		return res.data, res.err
+	case <-timer.C:
+		return StatfsData{}, fmt.Errorf("statfs %s timed out", path)
+	case <-ctx.Done():
+		return StatfsData{}, ctx.Err()
+	}
+}
+
 // readDiskSpace inspects filesystem space for mounts using statfs.
-func readDiskSpace(mounts []string, hostRoot string, now int64) []model.MetricSample {
+func readDiskSpace(ctx context.Context, mounts []string, hostRoot string, now int64) []model.MetricSample {
 	var samples []model.MetricSample
 	for _, mount := range mounts {
 		targetPath := mount
@@ -194,7 +273,7 @@ func readDiskSpace(mounts []string, hostRoot string, now int64) []model.MetricSa
 			targetPath = filepath.Join(hostRoot, mount)
 		}
 
-		stat, err := statfsFunc(targetPath)
+		stat, err := statfsWithTimeout(ctx, targetPath)
 		if err != nil {
 			continue
 		}
@@ -223,7 +302,8 @@ func readDiskSpace(mounts []string, hostRoot string, now int64) []model.MetricSa
 	return samples
 }
 
-// readDiskIO parses /proc/diskstats and returns total read and write bytes across whole physical devices.
+// readDiskIO parses /proc/diskstats and returns total read and write bytes across
+// whole physical devices, falling back to md/dm volumes when no raw disk is listed.
 func readDiskIO(procDir string) (diskIOSnapshot, error) {
 	path := filepath.Join(procDir, "diskstats")
 	f, err := os.Open(path)
@@ -232,7 +312,8 @@ func readDiskIO(procDir string) (diskIOSnapshot, error) {
 	}
 	defer f.Close()
 
-	var snap diskIOSnapshot
+	var raw, logical diskIOSnapshot
+	var matchedRaw bool
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -242,7 +323,9 @@ func readDiskIO(procDir string) (diskIOSnapshot, error) {
 		}
 
 		devName := fields[2]
-		if !physicalDiskRe.MatchString(devName) {
+		isRaw := physicalDiskRe.MatchString(devName)
+		isLogical := logicalDiskRe.MatchString(devName)
+		if !isRaw && !isLogical {
 			continue
 		}
 
@@ -254,12 +337,21 @@ func readDiskIO(procDir string) (diskIOSnapshot, error) {
 			continue
 		}
 
-		snap.readBytes += sectorsRead * 512
-		snap.writeBytes += sectorsWritten * 512
+		if isRaw {
+			matchedRaw = true
+			raw.readBytes += sectorsRead * 512
+			raw.writeBytes += sectorsWritten * 512
+		} else {
+			logical.readBytes += sectorsRead * 512
+			logical.writeBytes += sectorsWritten * 512
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return diskIOSnapshot{}, fmt.Errorf("scan diskstats: %w", err)
 	}
-	return snap, nil
+	if matchedRaw {
+		return raw, nil
+	}
+	return logical, nil
 }

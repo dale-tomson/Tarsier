@@ -1,11 +1,17 @@
 package metrics
 
 import (
+	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
 )
+
+// backwardClockResetThresholdSec is the backward step that resets a ring instead of being
+// ignored as stale jitter (more than 2x the default 10s collection interval).
+const backwardClockResetThresholdSec = 30
 
 // Point represents a compact 16-byte numeric time-series measurement in memory.
 type Point struct {
@@ -33,10 +39,11 @@ func (s Stats) AllBelow(threshold float64) bool {
 
 // SeriesRing is a thread-safe, fixed-capacity circular ring buffer for a single time series.
 type SeriesRing struct {
-	mu    sync.RWMutex
-	buf   []Point
-	head  int // next write index
-	count int // number of active valid points stored
+	mu       sync.RWMutex
+	buf      []Point
+	head     int   // next write index
+	count    int   // number of active valid points stored
+	lastSeen int64 // newest accepted timestamp, used for LRU eviction
 }
 
 // newSeriesRing allocates a fixed-size circular ring buffer.
@@ -65,9 +72,13 @@ func (r *SeriesRing) Push(ts int64, val float64) {
 			return
 		}
 
-		// Ignore stale out-of-order tick
+		// Ignore small out-of-order jitter; reset the ring on a real backward clock step.
 		if ts < last.TS {
-			return
+			if last.TS-ts <= backwardClockResetThresholdSec {
+				return
+			}
+			r.head = 0
+			r.count = 0
 		}
 	}
 
@@ -76,6 +87,14 @@ func (r *SeriesRing) Push(ts int64, val float64) {
 	if r.count < capLen {
 		r.count++
 	}
+	r.lastSeen = ts
+}
+
+// LastSeen returns the newest accepted timestamp, or 0 if the ring is empty.
+func (r *SeriesRing) LastSeen() int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastSeen
 }
 
 // Latest returns the most recent point in O(1) time.
@@ -189,11 +208,12 @@ type CacheStats struct {
 
 // HotCache provides an in-memory registry of fixed-capacity ring buffers for fast dashboard queries and alerts.
 type HotCache struct {
-	mu        sync.RWMutex
-	rings     map[SeriesKey]*SeriesRing
-	ringCap   int
-	maxSeries int
-	dropped   atomic.Uint64
+	mu           sync.RWMutex
+	rings        map[SeriesKey]*SeriesRing
+	ringCap      int
+	maxSeries    int
+	dropped      atomic.Uint64
+	lastWarnUnix atomic.Int64
 }
 
 // NewHotCache creates a HotCache with the given max series limit and per-series point capacity.
@@ -225,7 +245,7 @@ func (c *HotCache) Record(samples ...model.MetricSample) {
 			c.mu.Lock()
 			ring, ok = c.rings[key]
 			if !ok {
-				if len(c.rings) >= c.maxSeries {
+				if len(c.rings) >= c.maxSeries && !c.evictOldestLocked() {
 					c.dropped.Add(1)
 					c.mu.Unlock()
 					continue
@@ -238,6 +258,36 @@ func (c *HotCache) Record(samples ...model.MetricSample) {
 
 		ring.Push(s.TS, s.Value)
 	}
+}
+
+// evictOldestLocked removes the least-recently-seen series ring to make room at maxSeries.
+// Caller must hold c.mu.Lock().
+func (c *HotCache) evictOldestLocked() bool {
+	var victim SeriesKey
+	var oldest int64
+	found := false
+	for k, ring := range c.rings {
+		seen := ring.LastSeen()
+		if !found || seen < oldest {
+			victim, oldest, found = k, seen, true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(c.rings, victim)
+	c.warnRateLimited("hot cache at capacity, evicting least-recently-used series")
+	return true
+}
+
+// warnRateLimited logs msg at most once per minute.
+func (c *HotCache) warnRateLimited(msg string) {
+	now := time.Now().Unix()
+	last := c.lastWarnUnix.Load()
+	if now-last < 60 || !c.lastWarnUnix.CompareAndSwap(last, now) {
+		return
+	}
+	log.Printf("metrics: warning: %s (max_series=%d)", msg, c.maxSeries)
 }
 
 // GetLatest returns the newest point for the specified entity and metric.

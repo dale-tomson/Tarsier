@@ -190,7 +190,48 @@ func TestHotCache_MaxSeriesBoundAndConcurrency(t *testing.T) {
 	if stats.ActiveSeries > maxSeries {
 		t.Fatalf("ActiveSeries (%d) exceeded maxSeries cap (%d)", stats.ActiveSeries, maxSeries)
 	}
-	if stats.DroppedSeries == 0 {
-		t.Fatalf("expected dropped series when attempting 100 series against 50 cap")
+	if stats.ActiveSeries != maxSeries {
+		t.Fatalf("expected ActiveSeries == maxSeries (%d), got %d", maxSeries, stats.ActiveSeries)
+	}
+}
+
+func TestSeriesRing_BackwardClockStep(t *testing.T) {
+	ring := newSeriesRing(10)
+	ring.Push(1000, 1)
+	ring.Push(995, 2)
+	if pt, ok := ring.Latest(); !ok || pt.TS != 1000 {
+		t.Fatalf("small jitter should be ignored: latest=%+v ok=%v", pt, ok)
+	}
+
+	ring = newSeriesRing(10)
+	ring.Push(3600, 1)
+	ring.Push(100, 2)
+	ring.Push(110, 3)
+	if pt, ok := ring.Latest(); !ok || pt.TS != 110 || pt.Value != 3 {
+		t.Fatalf("backward clock step should reset ring: latest=%+v ok=%v", pt, ok)
+	}
+	stats, ok := ring.WindowStats(0)
+	if !ok || stats.Count != 2 {
+		t.Fatalf("WindowStats after reset = %+v ok=%v, want Count=2", stats, ok)
+	}
+}
+
+func TestHotCache_EvictsOldestIdleSeriesAtCap(t *testing.T) {
+	cache := NewHotCache(2, 10)
+	cache.Record(model.MetricSample{Entity: "s1", Metric: "cpu_pct", TS: 10, Value: 1})
+	cache.Record(model.MetricSample{Entity: "s2", Metric: "cpu_pct", TS: 20, Value: 2})
+	cache.Record(model.MetricSample{Entity: "s3", Metric: "cpu_pct", TS: 30, Value: 3})
+
+	if _, ok := cache.GetLatest("s1", "cpu_pct"); ok {
+		t.Fatalf("expected s1 to be evicted")
+	}
+	if _, ok := cache.GetLatest("s2", "cpu_pct"); !ok {
+		t.Fatalf("expected s2 to remain")
+	}
+	if pt, ok := cache.GetLatest("s3", "cpu_pct"); !ok || pt.TS != 30 {
+		t.Fatalf("expected s3 to be accepted, got %+v ok=%v", pt, ok)
+	}
+	if got := cache.Stats().ActiveSeries; got != 2 {
+		t.Fatalf("ActiveSeries = %d, want 2", got)
 	}
 }

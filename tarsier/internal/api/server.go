@@ -52,6 +52,7 @@ type ServerConfig struct {
 	LogDroppedFunc  func() uint64
 	ConfigPath      string
 	Version         string
+	OnReload        func(*config.Config)
 }
 
 type defaultServerClock struct{}
@@ -100,6 +101,7 @@ type Server struct {
 	tailCache           *logs.TailCache
 	clock               model.Clock
 	queryCache          *QueryCache
+	overviewTTL         time.Duration
 	auth                *auth.Authenticator
 	sessions            *auth.SessionStore
 	limiter             *auth.RateLimiter
@@ -115,6 +117,7 @@ type Server struct {
 	maintainer          *cleanup.DatabaseMaintainer
 	logDroppedFunc      func() uint64
 	configPath          string
+	onReload            func(*config.Config)
 	authHandlers        *auth.Handlers
 	assets              *AssetsHandler
 	router              *chi.Mux
@@ -150,7 +153,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		authHandlers = auth.NewHandlers(sc.Auth, sc.Sessions, sc.Limiter, sc.Config.Server.BaseURL, trustedProxies)
 	}
 
-	queryCache := NewQueryCache(256, 3*time.Second)
+	queryCache := NewQueryCache(256, durationOrDefault(sc.Config.Cache.QueryTTL, 3*time.Second))
 
 	clock := sc.Clock
 	if clock == nil {
@@ -167,6 +170,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		tailCache:           sc.TailCache,
 		clock:               clock,
 		queryCache:          queryCache,
+		overviewTTL:         durationOrDefault(sc.Config.Cache.OverviewTTL, 3*time.Second),
 		auth:                sc.Auth,
 		sessions:            sc.Sessions,
 		limiter:             sc.Limiter,
@@ -182,6 +186,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		maintainer:          sc.Maintainer,
 		logDroppedFunc:      sc.LogDroppedFunc,
 		configPath:          sc.ConfigPath,
+		onReload:            sc.OnReload,
 		authHandlers:        authHandlers,
 		assets:              assets,
 		version:             version,
@@ -465,6 +470,81 @@ func (s *Server) Addr() string {
 		return s.listener.Addr().String()
 	}
 	return ""
+}
+
+// durationOrDefault parses a config duration string, falling back on empty or invalid values.
+func durationOrDefault(val string, fallback time.Duration) time.Duration {
+	if d, err := config.ParseDuration(val); err == nil && d > 0 {
+		return d
+	}
+	return fallback
+}
+
+// Reload applies a new configuration to live subsystems and returns the settings
+// that require a process restart to take effect.
+func (s *Server) Reload(newCfg *config.Config) []string {
+	s.mu.Lock()
+	oldCfg := s.cfg
+	s.cfg = newCfg
+	s.mu.Unlock()
+
+	if s.dispatcher != nil {
+		s.dispatcher.Reload(newCfg.Notifiers)
+	}
+	if s.heartbeat != nil {
+		_ = s.heartbeat.Reload(newCfg.Heartbeat)
+	}
+	if s.queryCache != nil {
+		s.queryCache.Invalidate()
+	}
+	if s.onReload != nil {
+		s.onReload(newCfg)
+	}
+	return diffRestartRequired(oldCfg, newCfg)
+}
+
+// diffRestartRequired lists settings whose consumers only read them at startup.
+func diffRestartRequired(oldCfg, newCfg *config.Config) []string {
+	changed := []string{}
+	if oldCfg == nil || newCfg == nil {
+		return changed
+	}
+	add := func(name string, differs bool) {
+		if differs {
+			changed = append(changed, name)
+		}
+	}
+	add("server.listen", oldCfg.Server.Listen != newCfg.Server.Listen)
+	add("server.timezone", oldCfg.Server.Timezone != newCfg.Server.Timezone)
+	add("storage.path", oldCfg.Storage.Path != newCfg.Storage.Path)
+	add("auth.session_ttl", oldCfg.Auth.SessionTTL != newCfg.Auth.SessionTTL)
+	add("auth.lockout", oldCfg.Auth.Lockout != newCfg.Auth.Lockout)
+	add("auth.max_login_attempts", oldCfg.Auth.MaxLoginAttempts != newCfg.Auth.MaxLoginAttempts)
+	add("host.enabled", !boolPtrEqual(oldCfg.Host.Enabled, newCfg.Host.Enabled))
+	add("host.interval", oldCfg.Host.Interval != newCfg.Host.Interval)
+	add("docker.enabled", !boolPtrEqual(oldCfg.Docker.Enabled, newCfg.Docker.Enabled))
+	add("docker.socket", oldCfg.Docker.Socket != newCfg.Docker.Socket)
+	add("docker.stats_interval", oldCfg.Docker.StatsInterval != newCfg.Docker.StatsInterval)
+	add("cache.metric_max_series", oldCfg.Cache.MetricMaxSeries != newCfg.Cache.MetricMaxSeries)
+	add("cache.metric_ring_points", oldCfg.Cache.MetricRingPoints != newCfg.Cache.MetricRingPoints)
+	add("cache.query_ttl", oldCfg.Cache.QueryTTL != newCfg.Cache.QueryTTL)
+	add("cache.overview_ttl", oldCfg.Cache.OverviewTTL != newCfg.Cache.OverviewTTL)
+	add("retention.logs", oldCfg.Retention.Logs != newCfg.Retention.Logs)
+	add("retention.metrics_raw", oldCfg.Retention.MetricsRaw != newCfg.Retention.MetricsRaw)
+	add("retention.metrics_1m", oldCfg.Retention.Metrics1m != newCfg.Retention.Metrics1m)
+	add("retention.metrics_5m", oldCfg.Retention.Metrics5m != newCfg.Retention.Metrics5m)
+	add("retention.metrics_1d", oldCfg.Retention.Metrics1d != newCfg.Retention.Metrics1d)
+	add("cleanup.schedule", oldCfg.Cleanup.Schedule != newCfg.Cleanup.Schedule)
+	add("cleanup.batch_size", oldCfg.Cleanup.BatchSize != newCfg.Cleanup.BatchSize)
+	add("cleanup.batch_pause", oldCfg.Cleanup.BatchPause != newCfg.Cleanup.BatchPause)
+	return changed
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // Shutdown gracefully stops the HTTP server.

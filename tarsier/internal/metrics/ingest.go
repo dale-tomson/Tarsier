@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,15 +29,17 @@ type IngestStats struct {
 	Flushed     uint64
 	Dropped     uint64
 	SeriesCount int
+	Evicted     uint64
 }
 
 // Ingestor coordinates the series registry, in-memory hot cache, and single-writer batch writer.
 type Ingestor struct {
-	handle      *db.Handle
-	registry    *SeriesRegistry
-	cache       *HotCache
-	batchWriter *db.BatchWriter[model.MetricSample]
-	accepted    atomic.Uint64
+	handle        *db.Handle
+	registry      *SeriesRegistry
+	cache         *HotCache
+	batchWriter   *db.BatchWriter[model.MetricSample]
+	accepted      atomic.Uint64
+	pendingStaged map[SeriesKey]int64 // owned by the single BatchWriter flush goroutine
 }
 
 // NewIngestor creates an Ingestor backed by the given metrics database handle.
@@ -69,6 +73,10 @@ func NewIngestor(handle *db.Handle, opts IngestOptions) (*Ingestor, error) {
 		MaxBatchSize:  opts.MaxBatchSize,
 		FlushInterval: opts.FlushInterval,
 		QueueSize:     opts.QueueCapacity,
+		OnFlush: func() {
+			ing.registry.CommitStaged(ing.pendingStaged)
+			ing.pendingStaged = nil
+		},
 	}
 
 	ing.batchWriter = db.NewBatchWriter(handle.Writer, batchCfg, ing.flushBatch)
@@ -92,12 +100,24 @@ func (ing *Ingestor) Push(samples ...model.MetricSample) int {
 		return 0
 	}
 
+	// Drop samples SQLite cannot store (NaN/Inf would violate the REAL NOT NULL constraint).
+	valid := make([]model.MetricSample, 0, len(samples))
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) == 0 {
+		return 0
+	}
+
 	// 1. Immediate in-memory cache update
-	ing.cache.Record(samples...)
+	ing.cache.Record(valid...)
 
 	// 2. Enqueue into bounded BatchWriter queue
 	accepted := 0
-	for _, s := range samples {
+	for _, s := range valid {
 		if err := ing.batchWriter.TryEnqueue(s); err == nil {
 			accepted++
 			ing.accepted.Add(1)
@@ -112,11 +132,12 @@ func (ing *Ingestor) flushBatch(ctx context.Context, tx *sql.Tx, items []model.M
 		return nil
 	}
 
-	// 1. Resolve series IDs for all samples
+	// 1. Resolve series IDs for all samples; new IDs publish only after this tx commits.
+	staged := make(map[SeriesKey]int64)
+	ing.pendingStaged = staged
 	resolved := make([]resolvedItem, 0, len(items))
 	for _, item := range items {
-		// Use fast registry lookup or create using existing tx
-		seriesID, err := ing.registry.GetOrCreateWithTx(ctx, tx, item.Entity, item.Metric)
+		seriesID, err := ing.registry.GetOrCreateWithTxStaged(ctx, tx, item.Entity, item.Metric, staged)
 		if err != nil {
 			// Skip samples exceeding maxSeries limit rather than aborting entire batch
 			continue
@@ -143,7 +164,23 @@ func (ing *Ingestor) flushBatch(ctx context.Context, tx *sql.Tx, items []model.M
 
 		query, args := buildSampleRawInsert(chunk)
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return fmt.Errorf("insert sample_raw chunk (%d rows): %w", len(chunk), err)
+			if ctx.Err() != nil {
+				return fmt.Errorf("insert sample_raw chunk (%d rows): %w", len(chunk), err)
+			}
+			// Fall back to row-by-row inserts so one bad row does not discard the chunk.
+			var inserted int
+			for _, item := range chunk {
+				if _, rErr := tx.ExecContext(ctx,
+					"INSERT OR REPLACE INTO sample_raw (series_id, ts, v) VALUES (?, ?, ?);",
+					item.seriesID, item.ts, item.value); rErr != nil {
+					log.Printf("metrics ingest: skipping sample series_id=%d ts=%d: %v", item.seriesID, item.ts, rErr)
+					continue
+				}
+				inserted++
+			}
+			if inserted == 0 {
+				return fmt.Errorf("insert sample_raw chunk (%d rows): %w", len(chunk), err)
+			}
 		}
 	}
 
@@ -163,6 +200,7 @@ func (ing *Ingestor) Stats() IngestStats {
 		Flushed:     bwStats.Flushed,
 		Dropped:     bwStats.Dropped,
 		SeriesCount: ing.registry.Count(),
+		Evicted:     ing.registry.Evicted(),
 	}
 }
 

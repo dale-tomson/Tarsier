@@ -19,7 +19,7 @@ func isExcludedInterface(name string) bool {
 	if name == "lo" {
 		return true
 	}
-	prefixes := []string{"veth", "docker", "br-", "flannel", "cni", "cali", "tun", "tap"}
+	prefixes := []string{"veth", "docker", "br-", "flannel", "cni", "cali", "tun", "tap", "virbr", "lxc", "vnet", "cilium"}
 	for _, p := range prefixes {
 		if strings.HasPrefix(name, p) {
 			return true
@@ -28,9 +28,13 @@ func isExcludedInterface(name string) bool {
 	return false
 }
 
-// readNetIO parses /proc/net/dev and sums rx/tx bytes across physical host network interfaces.
+// readNetIO parses /proc/1/net/dev (host namespace in bridge-networked
+// containers) or /proc/net/dev and sums rx/tx bytes across physical interfaces.
 func readNetIO(procDir string) (netIOSnapshot, error) {
-	path := filepath.Join(procDir, "net", "dev")
+	path := filepath.Join(procDir, "1", "net", "dev")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		path = filepath.Join(procDir, "net", "dev")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return netIOSnapshot{}, fmt.Errorf("open net/dev: %w", err)

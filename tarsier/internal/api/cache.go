@@ -74,6 +74,15 @@ func NewQueryCache(maxSize int, ttl time.Duration) *QueryCache {
 
 // GetOrCompute returns cached JSON bytes or computes them via computeFn, coalescing concurrent requests.
 func (c *QueryCache) GetOrCompute(key string, computeFn func() ([]byte, error)) ([]byte, error) {
+	return c.GetOrComputeWithTTL(key, 0, computeFn)
+}
+
+// GetOrComputeWithTTL behaves like GetOrCompute using ttl for the stored entry;
+// a non-positive ttl falls back to the cache's default TTL.
+func (c *QueryCache) GetOrComputeWithTTL(key string, ttl time.Duration, computeFn func() ([]byte, error)) ([]byte, error) {
+	if ttl <= 0 {
+		ttl = c.ttl
+	}
 	now := time.Now()
 
 	c.mu.Lock()
@@ -126,7 +135,7 @@ func (c *QueryCache) GetOrCompute(key string, computeFn func() ([]byte, error)) 
 
 		c.entries[key] = cacheEntry{
 			data:      data,
-			expiresAt: time.Now().Add(c.ttl),
+			expiresAt: time.Now().Add(ttl),
 		}
 		c.order = append(c.order, key)
 		c.mu.Unlock()

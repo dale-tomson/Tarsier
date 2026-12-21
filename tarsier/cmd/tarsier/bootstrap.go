@@ -193,22 +193,6 @@ func bootstrapAlerting(ctx context.Context, cfg *config.Config, store *db.Store,
 	}, nil
 }
 
-// reloadAlertingOnSIGHUP applies reloaded config to alerting subsystems and clears cached source lookups.
-func reloadAlertingOnSIGHUP(alerting *alertingComponents, reloaded *config.Config) {
-	if alerting == nil {
-		return
-	}
-	if alerting.dispatcher != nil && reloaded != nil {
-		alerting.dispatcher.Reload(reloaded.Notifiers)
-	}
-	if alerting.heartbeatWorker != nil && reloaded != nil {
-		_ = alerting.heartbeatWorker.Reload(reloaded.Heartbeat)
-	}
-	if alerting.sourceResolver != nil {
-		alerting.sourceResolver.Reset()
-	}
-}
-
 // collectorHandles bundles collectors and their lifecycle controls.
 type collectorHandles struct {
 	dockerConnectedFunc func() bool
@@ -577,6 +561,11 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		},
 		ConfigPath: p.configPath,
 		Version:    Version,
+		OnReload: func(*config.Config) {
+			if p.alerts != nil && p.alerts.sourceResolver != nil {
+				p.alerts.sourceResolver.Reset()
+			}
+		},
 	})
 }
 
@@ -658,7 +647,7 @@ func heartbeatHealthCheck(cfg *config.Config, store *db.Store, ingestor *metrics
 }
 
 func parseDurationOrDefault(val string, defaultVal time.Duration) time.Duration {
-	d, err := time.ParseDuration(val)
+	d, err := config.ParseDuration(val)
 	if err != nil || d <= 0 {
 		return defaultVal
 	}

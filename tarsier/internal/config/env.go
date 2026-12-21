@@ -1,10 +1,10 @@
 package config
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 )
 
 var validVarNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -13,60 +13,71 @@ var validVarNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // Raw '$' characters not enclosed in '${...}' (such as bcrypt hashes) are left untouched.
 // Returns an error if a '${' sequence is unclosed or if the variable name is invalid.
 func ExpandEnv(raw []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	buf.Grow(len(raw))
+	expanded, _, err := expandEnvString(string(raw))
+	if err != nil {
+		return nil, err
+	}
+	return []byte(expanded), nil
+}
+
+// expandEnvString substitutes ${VAR}, ${VAR:-default}, and $${VAR} escapes,
+// returning the names of unset variables that had no default.
+func expandEnvString(s string) (string, []string, error) {
+	var buf strings.Builder
+	buf.Grow(len(s))
+	var unset []string
 
 	i := 0
-	for i < len(raw) {
-		if raw[i] == '$' {
-			// Check if next char is '{'
-			if i+1 < len(raw) && raw[i+1] == '{' {
-				// Find closing '}'
-				end := bytes.IndexByte(raw[i+2:], '}')
+	for i < len(s) {
+		if s[i] == '$' {
+			// Escaped literal: $${VAR} -> ${VAR}
+			if i+2 < len(s) && s[i+1] == '$' && s[i+2] == '{' {
+				buf.WriteString("${")
+				i += 3
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == '{' {
+				end := strings.IndexByte(s[i+2:], '}')
 				if end == -1 {
-					return nil, fmt.Errorf("unclosed environment variable substitution at index %d: %q", i, string(raw[i:]))
+					return "", nil, fmt.Errorf("unclosed environment variable substitution at index %d: %q", i, s[i:])
 				}
-				content := raw[i+2 : i+2+end]
+				content := s[i+2 : i+2+end]
 
-				// Parse ${VAR} or ${VAR:-default}
-				varName := ""
+				varName := content
 				defaultValue := ""
 				hasDefault := false
-
-				if sep := bytes.Index(content, []byte(":-")); sep != -1 {
-					varName = string(content[:sep])
-					defaultValue = string(content[sep+2:])
+				if sep := strings.Index(content, ":-"); sep != -1 {
+					varName = content[:sep]
+					defaultValue = content[sep+2:]
 					hasDefault = true
-				} else {
-					varName = string(content)
 				}
 
 				if varName == "" || !validVarNameRegex.MatchString(varName) {
-					return nil, fmt.Errorf("invalid environment variable name %q at index %d", varName, i)
+					return "", nil, fmt.Errorf("invalid environment variable name %q at index %d", varName, i)
 				}
 
 				val, found := os.LookupEnv(varName)
-				if hasDefault {
+				switch {
+				case hasDefault:
 					if found && val != "" {
 						buf.WriteString(val)
 					} else {
 						buf.WriteString(defaultValue)
 					}
-				} else {
-					if found {
-						buf.WriteString(val)
-					}
-					// If unset and no default, resolves to empty string
+				case found:
+					buf.WriteString(val)
+				default:
+					unset = append(unset, varName)
 				}
 
-				i = i + 2 + end + 1
+				i += 2 + end + 1
 				continue
 			}
 		}
 
-		buf.WriteByte(raw[i])
+		buf.WriteByte(s[i])
 		i++
 	}
 
-	return buf.Bytes(), nil
+	return buf.String(), unset, nil
 }
