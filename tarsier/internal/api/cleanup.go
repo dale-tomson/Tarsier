@@ -255,7 +255,17 @@ func (s *Server) handleCleanupRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dryRun := r.URL.Query().Get("dry_run") == "true"
+	dryRun := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("dry_run")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "invalid dry_run boolean")
+			return
+		}
+		dryRun = parsed
+	}
+	// Manual cleanups can outlast the server's 30s WriteTimeout.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 	log.Printf("[api] cleanup run requested (trigger=manual, dry_run=%v)", dryRun)
 
 	result, err := s.cleanupManager.Run(r.Context(), "manual", dryRun)
