@@ -269,11 +269,11 @@ onOverviewMounted() {
 if (!this.authenticated) return;
 if (window.hostView) {
 if (window.hostView.refresh) window.hostView.refresh();
-if (window.hostView.startRefreshTimer) window.hostView.startRefreshTimer();
+if (window.hostView.startRefreshTimer) window.hostView.startRefreshTimer('overview');
 }
 if (window.containersView) {
 if (window.containersView.refresh) window.containersView.refresh();
-if (window.containersView.startRefreshTimer) window.containersView.startRefreshTimer();
+if (window.containersView.startRefreshTimer) window.containersView.startRefreshTimer('overview');
 }
 if (window.alertsView) {
 if (window.alertsView.fetchActive) window.alertsView.fetchActive();
@@ -283,10 +283,10 @@ this.loadHealth();
 },
 onOverviewUnmounted() {
 if (window.hostView && window.hostView.stopRefreshTimer) {
-window.hostView.stopRefreshTimer();
+window.hostView.stopRefreshTimer('overview');
 }
 if (window.containersView && window.containersView.stopRefreshTimer) {
-window.containersView.stopRefreshTimer();
+window.containersView.stopRefreshTimer('overview');
 }
 }
 });

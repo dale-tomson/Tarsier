@@ -66,6 +66,7 @@ default: return 3600;
 }
 function ContainersController(appStore) {
 let refreshTimer = null;
+const timerOwners = new Set();
 let detailGen = 0;
 let chartGen = 0;
 const detailCharts = {};
@@ -106,14 +107,14 @@ return s === 'running' ? 'circle-healthy' : 'circle-na';
 },
 mounted() {
 this.refresh();
-this.startRefreshTimer();
+this.startRefreshTimer('containers');
 },
 unmounted() {
-this.stopRefreshTimer();
+this.stopRefreshTimer('containers');
 destroyDetailCharts();
 },
 detailMounted() {
-this.startRefreshTimer();
+this.startRefreshTimer('container-detail');
 const cName = (appStore.routeParams && appStore.routeParams.container) || (new URLSearchParams(window.location.hash.split('?')[1] || '').get('container')) || this.detailContainerName;
 if (cName) {
 this.loadDetail(cName);
@@ -122,14 +123,20 @@ this.loadDetail(cName);
 detailUnmounted() {
 detailGen++;
 chartGen++;
+this.stopRefreshTimer('container-detail');
 destroyDetailCharts();
 this.detailData = null;
 },
-startRefreshTimer() {
-if (refreshTimer) clearInterval(refreshTimer);
+startRefreshTimer(owner) {
+if (owner) timerOwners.add(owner);
+if (refreshTimer) {
+if (owner) return;
+clearInterval(refreshTimer);
+refreshTimer = null;
+}
 const intervalMap = { '5s': 5000, '10s': 10000, '30s': 30000 };
 const ms = intervalMap[appStore.refreshInterval];
-if (ms) {
+if (!ms || timerOwners.size === 0) return;
 refreshTimer = setInterval(() => {
 if (!appStore.authenticated || document.hidden) return;
 if (appStore.route === 'containers' || appStore.route === 'overview') {
@@ -138,9 +145,14 @@ this.refresh();
 this.loadDetail(this.detailContainerName, true);
 }
 }, ms);
-}
 },
-stopRefreshTimer() {
+stopRefreshTimer(owner) {
+if (owner) {
+timerOwners.delete(owner);
+if (timerOwners.size > 0) return;
+} else {
+timerOwners.clear();
+}
 if (refreshTimer) {
 clearInterval(refreshTimer);
 refreshTimer = null;

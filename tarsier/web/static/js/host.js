@@ -56,6 +56,7 @@ result.push(vals);
 return result;
 }
 function HostController(appStore) {
+const timerOwners = new Set();
 const ctrl = {
 store: appStore,
 summary: {
@@ -82,10 +83,10 @@ formatBps,
 async mounted() {
 this.initCharts();
 await this.refresh();
-this.startRefreshTimer();
+this.startRefreshTimer('host');
 },
 unmounted() {
-this.stopRefreshTimer();
+this.stopRefreshTimer('host');
 const chartIds = ['chart-cpu', 'chart-load', 'chart-mem', 'chart-net', 'chart-disk-io', 'chart-disk-space', 'overview-chart'];
 chartIds.forEach(id => window.TarsierCharts.unmountChart(id));
 },
@@ -230,21 +231,33 @@ if (this._lastOverviewData && window.TarsierCharts) {
 window.TarsierCharts.updateChart('overview-chart', this._lastOverviewData);
 }
 },
-startRefreshTimer() {
-this.stopRefreshTimer();
+startRefreshTimer(owner) {
+if (owner) timerOwners.add(owner);
+if (this._timer) {
+if (owner) return;
+clearInterval(this._timer);
+this._timer = null;
+}
 const intervalStr = this.store.refreshInterval;
 let ms = 10000;
 if (intervalStr === '5s') ms = 5000;
 else if (intervalStr === '10s') ms = 10000;
 else if (intervalStr === '30s') ms = 30000;
 else if (intervalStr === '0') return;
+if (timerOwners.size === 0) return;
 this._timer = setInterval(() => {
-if (!document.hidden && (this.store.route === 'host' || this.store.route === 'overview')) {
+if (!document.hidden && this.store.authenticated && (this.store.route === 'host' || this.store.route === 'overview')) {
 this.refresh();
 }
 }, ms);
 },
-stopRefreshTimer() {
+stopRefreshTimer(owner) {
+if (owner) {
+timerOwners.delete(owner);
+if (timerOwners.size > 0) return;
+} else {
+timerOwners.clear();
+}
 if (this._timer) {
 clearInterval(this._timer);
 this._timer = null;
