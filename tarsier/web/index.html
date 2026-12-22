@@ -26,7 +26,7 @@
     </script>
     <script src="/static/js/alerts.js">
     </script>
-    <script src="/static/js/settings.js?v=2">
+    <script src="/static/js/settings.js?v=3">
     </script>
   </head>
   <body v-scope>
@@ -2359,6 +2359,41 @@ v-text="ctxEntry.level.toUpperCase()">
                   </strong>
                 </span>
               </div>
+            </div>
+          </article>
+          <article style="margin-top: 1.5rem;" v-if="settingsView.sections.length">
+            <header>
+              <h4 style="margin-bottom:0;">
+                Editable Runtime Settings
+              </h4>
+            </header>
+            <p>
+              Saved sections override <code>tarsier.yaml</code> and are stored in <code>config.db</code>. Secrets stay in YAML and environment variables only.
+            </p>
+            <p v-if="settingsView.restartNotice" style="color:#b45309;" v-text="settingsView.restartNotice"></p>
+            <div v-for="sec in settingsView.sections" :key="sec.key" style="border-top:1px solid var(--pico-muted-border-color); padding-top:1rem; margin-top:1rem;">
+              <h5 style="display:flex; align-items:center; gap:0.5rem;">
+                <span v-text="sec.title"></span>
+                <span class="badge badge-muted" v-text="sec.source"></span>
+              </h5>
+              <form @submit.prevent="settingsView.saveSection(sec.key)">
+                <div class="grid">
+                  <label v-for="f in sec.fields" :key="f.path">
+                    <span v-text="f.label"></span>
+                    <input v-if="f.type === 'bool'" type="checkbox" :checked="settingsView.getField(sec.key, f.path)" @change="settingsView.setField(sec.key, f.path, $event.target.checked, 'bool')">
+                    <input v-else :type="f.type === 'number' ? 'number' : 'text'" :step="f.type === 'number' ? 'any' : null" :value="settingsView.getField(sec.key, f.path)" @input="settingsView.setField(sec.key, f.path, $event.target.value, f.type)">
+                  </label>
+                </div>
+                <p v-if="settingsView.errors[sec.key]" style="color:#dc2626;" v-text="settingsView.errors[sec.key]"></p>
+                <div class="settings-actions">
+                  <button type="submit" :aria-busy="settingsView.saving[sec.key]" style="margin:0;">
+                    Save
+                  </button>
+                  <button type="button" class="outline secondary" :disabled="sec.source !== 'db' || settingsView.saving[sec.key]" @click="settingsView.resetSection(sec.key)" style="margin:0;">
+                    Reset to YAML
+                  </button>
+                </div>
+              </form>
             </div>
           </article>
           <article style="margin-top: 1.5rem;">

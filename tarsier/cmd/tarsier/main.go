@@ -70,24 +70,35 @@ func main() {
 	log.Printf("Starting Tarsier %s (commit: %s, built: %s, go: %s, target: %s/%s)",
 		Version, Commit, BuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 
-	cfg, err := config.Load(configPath)
+	yamlCfg, err := config.Load(configPath)
 	if err != nil {
 		log.Fatalf("Fatal: failed to load configuration from %s: %v", configPath, err)
 	}
-
-	sanitized := cfg.Sanitized()
 	log.Printf("Configuration loaded successfully from %s", configPath)
-	log.Printf("Storage directory: %s (logs cap: %s, metrics cap: %s)",
-		sanitized.Storage.Path, sanitized.Storage.LogsMaxSize, sanitized.Storage.MetricsMaxSize)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	store, closeStore, err := bootstrapStorage(ctx, cfg)
+	store, closeStore, err := bootstrapStorage(ctx, yamlCfg)
 	if err != nil {
 		log.Fatalf("Fatal: %v", err)
 	}
 	defer closeStore()
+
+	settingsStore := config.NewSettingsStore(store.Config, nil)
+	cfg, err := settingsStore.Load(ctx, yamlCfg)
+	if err != nil {
+		log.Fatalf("Fatal: failed to apply saved settings from config.db: %v", err)
+	}
+	if metas, metaErr := settingsStore.StoredMetas(ctx); metaErr == nil {
+		for _, meta := range metas {
+			log.Printf("settings: section %q overridden from config.db (version %d)", meta.Section, meta.Version)
+		}
+	}
+
+	sanitized := cfg.Sanitized()
+	log.Printf("Storage directory: %s (logs cap: %s, metrics cap: %s)",
+		sanitized.Storage.Path, sanitized.Storage.LogsMaxSize, sanitized.Storage.MetricsMaxSize)
 
 	authenticator, sessions, limiter, err := bootstrapAuth(cfg, store)
 	if err != nil {
@@ -122,6 +133,7 @@ func main() {
 
 	server, err := bootstrapServer(serverParams{
 		cfg:                 cfg,
+		settingsStore:       settingsStore,
 		configPath:          configPath,
 		store:               store,
 		ingestor:            ingestor,
@@ -151,9 +163,14 @@ func main() {
 
 	config.ListenSIGHUP(func() {
 		log.Printf("Received SIGHUP, reloading configuration from %s...", configPath)
-		reloaded, err := config.Load(configPath)
+		reloadedYAML, err := config.Load(configPath)
 		if err != nil {
 			log.Printf("Error reloading configuration: %v (retaining previous configuration)", err)
+			return
+		}
+		reloaded, err := settingsStore.Load(ctx, reloadedYAML)
+		if err != nil {
+			log.Printf("Error applying saved settings: %v (retaining previous configuration)", err)
 			return
 		}
 		if restartRequired := server.Reload(reloaded); len(restartRequired) > 0 {

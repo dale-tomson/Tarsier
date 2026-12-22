@@ -29,6 +29,7 @@ import (
 // ServerConfig provides dependencies for the API and static server.
 type ServerConfig struct {
 	Config          *config.Config
+	SettingsStore   *config.SettingsStore
 	ConfigDB        *db.Handle
 	MetricsDB       *db.Handle
 	HotCache        *metrics.HotCache
@@ -94,6 +95,7 @@ type MemoryHealth struct {
 type Server struct {
 	cfg                   *config.Config
 	configDB              *db.Handle
+	settingsStore         *config.SettingsStore
 	metricsDB             *db.Handle
 	hotCache              *metrics.HotCache
 	rollup                *metrics.RollupEngine
@@ -162,10 +164,15 @@ func NewServer(sc ServerConfig) (*Server, error) {
 	if clock == nil {
 		clock = defaultServerClock{}
 	}
+	settingsStore := sc.SettingsStore
+	if settingsStore == nil && sc.ConfigDB != nil {
+		settingsStore = config.NewSettingsStore(sc.ConfigDB, clock)
+	}
 
 	s := &Server{
 		cfg:                 sc.Config,
 		configDB:            sc.ConfigDB,
+		settingsStore:       settingsStore,
 		metricsDB:           sc.MetricsDB,
 		hotCache:            sc.HotCache,
 		rollup:              sc.Rollup,
@@ -205,6 +212,30 @@ func (s *Server) getCfg() *config.Config {
 	cfg := s.cfg
 	s.mu.RUnlock()
 	return cfg
+}
+
+func (s *Server) configFilePath() string {
+	if s.configPath != "" {
+		return s.configPath
+	}
+	return config.ResolveConfigPath("")
+}
+
+// loadYAMLConfig parses the YAML file without applying DB settings.
+func (s *Server) loadYAMLConfig() (*config.Config, error) {
+	return config.Load(s.configFilePath())
+}
+
+// loadEffectiveConfig parses YAML and overlays saved config.db sections.
+func (s *Server) loadEffectiveConfig(ctx context.Context) (*config.Config, error) {
+	base, err := s.loadYAMLConfig()
+	if err != nil {
+		return nil, err
+	}
+	if s.settingsStore == nil {
+		return base, nil
+	}
+	return s.settingsStore.Load(ctx, base)
 }
 
 func (s *Server) setupRoutes() {
@@ -272,6 +303,11 @@ func (s *Server) setupRoutes() {
 				authGroup.Get("/system/cleanup/template", s.handleCleanupTemplateDownload)
 				authGroup.Post("/system/cleanup/preview", s.handleCleanupPreview)
 				authGroup.Post("/system/reload", s.handleSystemReload)
+
+				authGroup.Get("/settings", s.handleSettingsList)
+				authGroup.Get("/settings/{section}", s.handleSettingsGet)
+				authGroup.Put("/settings/{section}", s.handleSettingsPut)
+				authGroup.Delete("/settings/{section}", s.handleSettingsDelete)
 			})
 		}
 	})
@@ -539,14 +575,18 @@ func diffRestartRequired(oldCfg, newCfg *config.Config) []string {
 	add("cache.metric_ring_points", oldCfg.Cache.MetricRingPoints != newCfg.Cache.MetricRingPoints)
 	add("cache.query_ttl", oldCfg.Cache.QueryTTL != newCfg.Cache.QueryTTL)
 	add("cache.overview_ttl", oldCfg.Cache.OverviewTTL != newCfg.Cache.OverviewTTL)
-	add("retention.logs", oldCfg.Retention.Logs != newCfg.Retention.Logs)
-	add("retention.metrics_raw", oldCfg.Retention.MetricsRaw != newCfg.Retention.MetricsRaw)
-	add("retention.metrics_1m", oldCfg.Retention.Metrics1m != newCfg.Retention.Metrics1m)
-	add("retention.metrics_5m", oldCfg.Retention.Metrics5m != newCfg.Retention.Metrics5m)
-	add("retention.metrics_1d", oldCfg.Retention.Metrics1d != newCfg.Retention.Metrics1d)
 	add("cleanup.schedule", oldCfg.Cleanup.Schedule != newCfg.Cleanup.Schedule)
 	add("cleanup.batch_size", oldCfg.Cleanup.BatchSize != newCfg.Cleanup.BatchSize)
 	add("cleanup.batch_pause", oldCfg.Cleanup.BatchPause != newCfg.Cleanup.BatchPause)
+	add("update_check.enabled", !boolPtrEqual(oldCfg.UpdateCheck.Enabled, newCfg.UpdateCheck.Enabled))
+	add("update_check.interval", oldCfg.UpdateCheck.Interval != newCfg.UpdateCheck.Interval)
+	add("update_check.repo", oldCfg.UpdateCheck.Repo != newCfg.UpdateCheck.Repo)
+	add("ingest.enabled", !boolPtrEqual(oldCfg.Ingest.Enabled, newCfg.Ingest.Enabled))
+	add("ingest.segment_max_bytes", oldCfg.Ingest.SegmentMaxBytes != newCfg.Ingest.SegmentMaxBytes)
+	add("ingest.max_spool_bytes", oldCfg.Ingest.MaxSpoolBytes != newCfg.Ingest.MaxSpoolBytes)
+	add("ingest.max_raw_rows", oldCfg.Ingest.MaxRawRows != newCfg.Ingest.MaxRawRows)
+	add("ingest.max_routes", oldCfg.Ingest.MaxRoutes != newCfg.Ingest.MaxRoutes)
+	add("ingest.sample_rate", oldCfg.Ingest.SampleRate != newCfg.Ingest.SampleRate)
 	return changed
 }
 

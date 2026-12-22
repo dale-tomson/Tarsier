@@ -408,7 +408,7 @@ func indexOfFold(b []byte, s string) int {
 	first := s[0] | 0x20
 	max := len(b) - len(s)
 	for i := 0; i <= max; i++ {
-		if (b[i] | 0x20) == first && hasPrefixFold(b[i:], s) {
+		if (b[i]|0x20) == first && hasPrefixFold(b[i:], s) {
 			return i
 		}
 	}

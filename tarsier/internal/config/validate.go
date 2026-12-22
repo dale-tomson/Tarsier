@@ -326,6 +326,63 @@ func Validate(c *Config) error {
 		errs = append(errs, err.Error())
 	}
 
+	// Update check validation
+	if d, err := ParseDuration(c.UpdateCheck.Interval); err != nil {
+		errs = append(errs, fmt.Sprintf("update_check.interval invalid: %v", err))
+	} else if d < time.Hour {
+		errs = append(errs, fmt.Sprintf("update_check.interval must be at least 1h, got %s", c.UpdateCheck.Interval))
+	}
+	if strings.TrimSpace(c.UpdateCheck.Repo) == "" {
+		errs = append(errs, "update_check.repo must not be empty")
+	}
+
+	// Ingest validation
+	if c.Ingest.SegmentMaxBytes <= 0 {
+		errs = append(errs, "ingest.segment_max_bytes must be > 0")
+	}
+	if c.Ingest.MaxSpoolBytes <= 0 {
+		errs = append(errs, "ingest.max_spool_bytes must be > 0")
+	} else if c.Ingest.MaxSpoolBytes < 2*c.Ingest.SegmentMaxBytes {
+		errs = append(errs, "ingest.max_spool_bytes must be at least 2 * ingest.segment_max_bytes")
+	}
+	if c.Ingest.MaxRawRows <= 0 {
+		errs = append(errs, "ingest.max_raw_rows must be > 0")
+	}
+	if c.Ingest.MaxRoutes <= 0 {
+		errs = append(errs, "ingest.max_routes must be > 0")
+	}
+	if math.IsNaN(c.Ingest.SampleRate) || math.IsInf(c.Ingest.SampleRate, 0) || c.Ingest.SampleRate <= 0 || c.Ingest.SampleRate > 1 {
+		errs = append(errs, fmt.Sprintf("ingest.sample_rate must be > 0 and <= 1, got %v", c.Ingest.SampleRate))
+	}
+	var rawDur, hourlyDur, dailyDur time.Duration
+	var rawOK, hourlyOK, dailyOK bool
+	if err := validatePositiveDuration("ingest.retention.raw", c.Ingest.Retention.Raw); err != nil {
+		errs = append(errs, err.Error())
+	} else {
+		rawDur, _ = ParseDuration(c.Ingest.Retention.Raw)
+		rawOK = true
+	}
+	if err := validatePositiveDuration("ingest.retention.hourly", c.Ingest.Retention.Hourly); err != nil {
+		errs = append(errs, err.Error())
+	} else {
+		hourlyDur, _ = ParseDuration(c.Ingest.Retention.Hourly)
+		hourlyOK = true
+	}
+	if err := validatePositiveDuration("ingest.retention.daily", c.Ingest.Retention.Daily); err != nil {
+		errs = append(errs, err.Error())
+	} else {
+		dailyDur, _ = ParseDuration(c.Ingest.Retention.Daily)
+		dailyOK = true
+	}
+	if rawOK && hourlyOK && dailyOK {
+		if rawDur > hourlyDur {
+			errs = append(errs, "ingest.retention.raw must not exceed ingest.retention.hourly")
+		}
+		if hourlyDur > dailyDur {
+			errs = append(errs, "ingest.retention.hourly must not exceed ingest.retention.daily")
+		}
+	}
+
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}

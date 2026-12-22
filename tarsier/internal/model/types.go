@@ -166,9 +166,9 @@ func (e LogEntry) String() string {
 
 // MetricSample represents a single numeric telemetry measurement.
 type MetricSample struct {
-	Entity string  // e.g., "host", "disk:/", "disk:/mnt/data", "container:api"
-	Metric string  // e.g., "cpu_pct", "mem_used", "disk_used_pct", "net_rx_bps"
-	TS     int64   // Unix timestamp in seconds
+	Entity string // e.g., "host", "disk:/", "disk:/mnt/data", "container:api"
+	Metric string // e.g., "cpu_pct", "mem_used", "disk_used_pct", "net_rx_bps"
+	TS     int64  // Unix timestamp in seconds
 	Value  float64
 }
 

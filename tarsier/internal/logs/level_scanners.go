@@ -413,4 +413,3 @@ func scanHTTPStatusHint(line []byte) (model.Level, bool) {
 	}
 	return model.LevelUnknown, false
 }
-

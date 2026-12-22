@@ -106,4 +106,3 @@ func (d *SourceDetector) updateLastLevel(lvl model.Level, tsNS int64) {
 		d.lastLevelTS = tsNS
 	}
 }
-

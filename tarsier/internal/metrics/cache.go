@@ -15,7 +15,7 @@ const backwardClockResetThresholdSec = 30
 
 // Point represents a compact 16-byte numeric time-series measurement in memory.
 type Point struct {
-	TS    int64   // Unix timestamp in seconds
+	TS    int64 // Unix timestamp in seconds
 	Value float64
 }
 

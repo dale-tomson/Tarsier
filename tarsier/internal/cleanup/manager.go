@@ -50,14 +50,14 @@ type CleanupRunResult struct {
 
 // CleanupManagerConfig encapsulates dependencies for the end-to-end CleanupManager.
 type CleanupManagerConfig struct {
-	Config         *config.Config
-	Store          *db.Store
-	ReportBuilder  *ReportBuilder
-	TemplateEngine *TemplateEngine
-	Deliverer      *ReportDeliverer
-	Maintainer     PostCleanupMaintainer
-	BatchSize      int
-	BatchPause     time.Duration
+	Config           *config.Config
+	Store            *db.Store
+	ReportBuilder    *ReportBuilder
+	TemplateEngine   *TemplateEngine
+	Deliverer        *ReportDeliverer
+	Maintainer       PostCleanupMaintainer
+	BatchSize        int
+	BatchPause       time.Duration
 	Sleeper          func(context.Context, time.Duration) error
 	PruneSessions    func(context.Context) error
 	LogFileReleasers []LogFileReleaser
@@ -65,6 +65,7 @@ type CleanupManagerConfig struct {
 
 // CleanupManager coordinates planning, reporting, delivery, pruning, and compaction.
 type CleanupManager struct {
+	cfgMu          sync.RWMutex
 	cfg            *config.Config
 	store          *db.Store
 	reportBuilder  *ReportBuilder
@@ -130,6 +131,26 @@ func NewCleanupManager(cfg CleanupManagerConfig) (*CleanupManager, error) {
 		pruneSessions:  cfg.PruneSessions,
 		stopCh:         make(chan struct{}),
 	}, nil
+}
+
+// SetConfig swaps the config used for subsequent retention plans and watchdog checks.
+func (m *CleanupManager) SetConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	m.cfgMu.Lock()
+	m.cfg = cfg
+	m.cfgMu.Unlock()
+}
+
+func (m *CleanupManager) getCfg() *config.Config {
+	m.cfgMu.RLock()
+	cfg := m.cfg
+	m.cfgMu.RUnlock()
+	if cfg == nil {
+		return config.NewDefaultConfig()
+	}
+	return cfg
 }
 
 // FormatSummaryBody formats the concise plain-text summary body for notification emails and Discord embeds.
@@ -212,7 +233,8 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 		trigger, report.TotalLogsPurged, FormatBytes(report.TotalBytesReclaim), len(report.Sources))
 
 	// Render report
-	format := strings.ToLower(strings.TrimSpace(m.cfg.Cleanup.Report.Format))
+	cfg := m.getCfg()
+	format := strings.ToLower(strings.TrimSpace(cfg.Cleanup.Report.Format))
 	if format != "html" {
 		format = "text"
 	}
@@ -300,7 +322,7 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 		trigger, len(plan.ExpiredChunks), logsDeleted, FormatBytes(bytesReclaimed))
 
 	// B. Emergency size-cap check
-	if logsMaxSize, pErr := config.ParseBytes(m.cfg.Storage.LogsMaxSize); pErr == nil && logsMaxSize > 0 {
+	if logsMaxSize, pErr := config.ParseBytes(cfg.Storage.LogsMaxSize); pErr == nil && logsMaxSize > 0 {
 		todayUTC := startedAt.Format("2006-01-02")
 		_, capBytes, capLines, _ := m.executor.EnforceLogsSizeCap(logsMaxSize, todayUTC)
 		result.BytesReclaimed += capBytes
@@ -323,7 +345,7 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 	result.MetricsDeleted = metricsPruned
 
 	// Metrics DB size cap
-	if metricsMaxSize, pErr := config.ParseBytes(m.cfg.Storage.MetricsMaxSize); pErr == nil && metricsMaxSize > 0 {
+	if metricsMaxSize, pErr := config.ParseBytes(cfg.Storage.MetricsMaxSize); pErr == nil && metricsMaxSize > 0 {
 		capPruned, capErr := m.executor.EnforceMetricsSizeCap(ctx, metricsMaxSize)
 		if capErr != nil {
 			log.Printf("[cleanup] [%s] metrics size cap enforcement warning: %v", trigger, capErr)
@@ -355,8 +377,8 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 	}
 
 	logsDir := ""
-	if m.cfg != nil && m.cfg.Storage.Path != "" {
-		logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
+	if cfg.Storage.Path != "" {
+		logsDir = filepath.Join(cfg.Storage.Path, "logs")
 	}
 	sourcesPruned, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir)
 	if err != nil {
@@ -391,46 +413,47 @@ func (m *CleanupManager) Run(ctx context.Context, trigger string, dryRun bool) (
 
 // ComputeRetentionPlan computes cutoffs and discovers expired chunks from config.
 func (m *CleanupManager) ComputeRetentionPlan(now time.Time, dryRun bool) (RetentionPlan, error) {
+	cfg := m.getCfg()
 	plan := RetentionPlan{
 		GeneratedAt: now,
 		DryRun:      dryRun,
 	}
 
 	// 1. Logs cutoff
-	if m.cfg.Retention.Logs != "" {
-		d, err := config.ParseDuration(m.cfg.Retention.Logs)
+	if cfg.Retention.Logs != "" {
+		d, err := config.ParseDuration(cfg.Retention.Logs)
 		if err == nil && d > 0 {
 			plan.LogsCutoffTS = now.Add(-d).UnixNano()
 		}
 	}
 
 	// 2. Metrics Raw cutoff
-	if m.cfg.Retention.MetricsRaw != "" {
-		d, err := config.ParseDuration(m.cfg.Retention.MetricsRaw)
+	if cfg.Retention.MetricsRaw != "" {
+		d, err := config.ParseDuration(cfg.Retention.MetricsRaw)
 		if err == nil && d > 0 {
 			plan.RawCutoffTS = now.Add(-d).Unix()
 		}
 	}
 
 	// 3. Rollup 1m cutoff
-	if m.cfg.Retention.Metrics1m != "" {
-		d, err := config.ParseDuration(m.cfg.Retention.Metrics1m)
+	if cfg.Retention.Metrics1m != "" {
+		d, err := config.ParseDuration(cfg.Retention.Metrics1m)
 		if err == nil && d > 0 {
 			plan.Rollup1mCutoff = now.Add(-d).Unix()
 		}
 	}
 
 	// 4. Rollup 5m cutoff
-	if m.cfg.Retention.Metrics5m != "" {
-		d, err := config.ParseDuration(m.cfg.Retention.Metrics5m)
+	if cfg.Retention.Metrics5m != "" {
+		d, err := config.ParseDuration(cfg.Retention.Metrics5m)
 		if err == nil && d > 0 {
 			plan.Rollup5mCutoff = now.Add(-d).Unix()
 		}
 	}
 
 	// 5. Rollup 1d cutoff
-	if m.cfg.Retention.Metrics1d != "" {
-		d, err := config.ParseDuration(m.cfg.Retention.Metrics1d)
+	if cfg.Retention.Metrics1d != "" {
+		d, err := config.ParseDuration(cfg.Retention.Metrics1d)
 		if err == nil && d > 0 {
 			plan.Rollup1dCutoff = now.Add(-d).Unix()
 		}
@@ -462,7 +485,7 @@ func (m *CleanupManager) ComputeRetentionPlan(now time.Time, dryRun bool) (Reten
 		}
 	}
 
-	logsDir := filepath.Join(m.cfg.Storage.Path, "logs")
+	logsDir := filepath.Join(cfg.Storage.Path, "logs")
 	chunks, err := DiscoverExpiredChunks(logsDir, plan.LogsCutoffTS, sourcesMap)
 	if err == nil {
 		plan.ExpiredChunks = chunks
@@ -507,9 +530,10 @@ func (m *CleanupManager) persistRunRecord(ctx context.Context, res *CleanupRunRe
 
 // containersCutoffTS returns the Unix seconds cutoff for pruning exited containers.
 func (m *CleanupManager) containersCutoffTS(now time.Time) int64 {
+	cfg := m.getCfg()
 	d := 6 * time.Hour
-	if m.cfg != nil && m.cfg.Retention.ContainersExited != "" {
-		if parsed, err := config.ParseDuration(m.cfg.Retention.ContainersExited); err == nil && parsed > 0 {
+	if cfg.Retention.ContainersExited != "" {
+		if parsed, err := config.ParseDuration(cfg.Retention.ContainersExited); err == nil && parsed > 0 {
 			d = parsed
 		}
 	}
@@ -531,9 +555,10 @@ func (m *CleanupManager) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-watchdogTicker.C:
+				cfg := m.getCfg()
 				// 1. Check size cap watchdog
-				if logsMaxSize, err := config.ParseBytes(m.cfg.Storage.LogsMaxSize); err == nil && logsMaxSize > 0 {
-					logsDir := filepath.Join(m.cfg.Storage.Path, "logs")
+				if logsMaxSize, err := config.ParseBytes(cfg.Storage.LogsMaxSize); err == nil && logsMaxSize > 0 {
+					logsDir := filepath.Join(cfg.Storage.Path, "logs")
 					var totalBytes int64
 					_ = filepath.Walk(logsDir, func(_ string, info os.FileInfo, _ error) error {
 						if info != nil && !info.IsDir() {
@@ -581,8 +606,8 @@ func (m *CleanupManager) runHourlyMaintenance(ctx context.Context, now time.Time
 	}
 
 	logsDir := ""
-	if m.cfg != nil && m.cfg.Storage.Path != "" {
-		logsDir = filepath.Join(m.cfg.Storage.Path, "logs")
+	if cfg := m.getCfg(); cfg.Storage.Path != "" {
+		logsDir = filepath.Join(cfg.Storage.Path, "logs")
 	}
 	if prunedSources, err := m.executor.PruneOrphanedContainerSources(ctx, logsDir); err != nil {
 		log.Printf("[cleanup] hourly orphaned container source prune failed: %v", err)

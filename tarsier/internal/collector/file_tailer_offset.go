@@ -98,4 +98,3 @@ func SaveFileSourceOffset(ctx context.Context, configDB *db.Handle, sourceID int
 		return err
 	})
 }
-
