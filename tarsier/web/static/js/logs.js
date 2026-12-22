@@ -291,7 +291,7 @@ const hashQuery = window.location.hash.includes('?') ? window.location.hash.spli
 const urlParams = new URLSearchParams(hashQuery);
 let containerParam = (appStore.routeParams && appStore.routeParams.container) || urlParams.get('container') || '';
 if (containerParam) {
-containerParam = decodeURIComponent(containerParam).trim().replace(/^\/+/, '');
+containerParam = String(containerParam).trim().replace(/^\/+/, '');
 }
 const res = await appStore.apiFetch('/api/v1/sources');
 this.sources = (res && res.sources) || [];
