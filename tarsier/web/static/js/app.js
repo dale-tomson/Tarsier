@@ -96,6 +96,13 @@ window.alertsView.startTimer();
 dailySummary: null,
 authenticated: false,
 user: '',
+_lastAuthExpiredToastAt: 0,
+stopAllTimers() {
+if (window.hostView && window.hostView.stopRefreshTimer) window.hostView.stopRefreshTimer();
+if (window.containersView && window.containersView.stopRefreshTimer) window.containersView.stopRefreshTimer();
+if (window.logsView && window.logsView.stopPolling) window.logsView.stopPolling();
+if (window.alertsView && window.alertsView.stopTimer) window.alertsView.stopTimer();
+},
 get truncatedUser() {
 const u = this.user || '';
 if (!u) return '';
@@ -131,8 +138,13 @@ const res = await fetch(path, opts);
 if (res.status === 401) {
 this.authenticated = false;
 this.user = '';
+this.stopAllTimers();
 if (path !== '/api/v1/auth/me') {
+const now = Date.now();
+if (now - this._lastAuthExpiredToastAt > 5000) {
+this._lastAuthExpiredToastAt = now;
 this.toast.show('Session expired. Please log in again.', 'warning');
+}
 }
 throw new Error('Unauthorized');
 }
@@ -230,6 +242,7 @@ await this.apiFetch('/api/v1/auth/logout', { method: 'POST' });
 }
 this.authenticated = false;
 this.user = '';
+this.stopAllTimers();
 this.toast.show('Logged out', 'info');
 },
 async loadSettings() {

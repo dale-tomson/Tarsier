@@ -131,6 +131,7 @@ const intervalMap = { '5s': 5000, '10s': 10000, '30s': 30000 };
 const ms = intervalMap[appStore.refreshInterval];
 if (ms) {
 refreshTimer = setInterval(() => {
+if (!appStore.authenticated || document.hidden) return;
 if (appStore.route === 'containers' || appStore.route === 'overview') {
 this.refresh();
 } else if (appStore.route === 'container-detail' && this.detailContainerName) {
@@ -146,6 +147,7 @@ refreshTimer = null;
 }
 },
 async refresh() {
+if (!appStore.authenticated) return;
 try {
 const res = await appStore.apiFetch('/api/v1/containers');
 if (res) {
