@@ -18,33 +18,59 @@ return `${y}-${m}-${day} ${hh}:${mm}:${ss}.${ms}`;
 return isoStr;
 }
 }
-function highlightSegments(line, query, isRegex) {
-if (!query || !line) {
-return [{ text: line, match: false }];
-}
-if (line.length > 10000) {
-return [{ text: line, match: false }];
-}
+const MAX_HIGHLIGHT_MATCHES = 50;
+const MAX_LINE_HIGHLIGHT_LEN = 2000;
+const MAX_HIGHLIGHT_QUERY_LEN = 256;
+const MAX_LOG_ENTRIES = 2000;
+const MAX_POLL_PAGES = 10;
+let cachedRegexKey = '';
+let cachedRegex = null;
+function compileHighlightRegex(query, isRegex) {
+if (isRegex && query.length > MAX_HIGHLIGHT_QUERY_LEN) return null;
+if (isRegex && /\([^)]*[+*][^)]*\)[+*{]/.test(query)) return null;
+const key = (isRegex ? 'r:' : 'p:') + query;
+if (key === cachedRegexKey && cachedRegex) return cachedRegex;
 let re;
-if (isRegex) {
 try {
+if (isRegex) {
 re = new RegExp(query, 'gi');
-} catch (e) {
-return [{ text: line, match: false }];
-}
 } else {
 const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 re = new RegExp(escaped, 'gi');
 }
+} catch (e) {
+return null;
+}
+cachedRegexKey = key;
+cachedRegex = re;
+return re;
+}
+function highlightSegments(line, query, isRegex) {
+if (!query || !line) {
+return [{ text: line, match: false }];
+}
+if (line.length > MAX_LINE_HIGHLIGHT_LEN) {
+return [{ text: line, match: false }];
+}
+const re = compileHighlightRegex(query, isRegex);
+if (!re) {
+return [{ text: line, match: false }];
+}
+re.lastIndex = 0;
 const segments = [];
 let lastIndex = 0;
 let match;
+let matches = 0;
 while ((match = re.exec(line)) !== null) {
+if (matches >= MAX_HIGHLIGHT_MATCHES) {
+break;
+}
 if (match.index > lastIndex) {
 segments.push({ text: line.substring(lastIndex, match.index), match: false });
 }
 segments.push({ text: match[0], match: true });
 lastIndex = re.lastIndex;
+matches++;
 if (match[0].length === 0) {
 re.lastIndex++;
 }
@@ -84,6 +110,10 @@ fromCache: !!(res.from_cache !== undefined ? res.from_cache : res.fromCache)
 };
 }
 window.LogsController = function(appStore) {
+let fetchSeq = 0;
+let pollSeq = 0;
+let fetchAbort = null;
+let pollAbort = null;
 return {
 sources: [],
 selectedSource: '',
@@ -278,7 +308,21 @@ this.closeSourceDropdown();
 };
 document.addEventListener('click', this.boundDocClickHandler);
 },
+cancelInflight() {
+fetchSeq++;
+pollSeq++;
+if (fetchAbort) {
+fetchAbort.abort();
+fetchAbort = null;
+}
+if (pollAbort) {
+pollAbort.abort();
+pollAbort = null;
+}
+this.pollInflight = false;
+},
 unmounted() {
+this.cancelInflight();
 this.stopPolling();
 if (this.boundKeyHandler) {
 window.removeEventListener('keydown', this.boundKeyHandler);
@@ -343,6 +387,7 @@ async refreshAll() {
 await this.loadSources();
 },
 onSourceChange() {
+this.cancelInflight();
 this.nextCursor = '';
 this.hasMore = false;
 this.entries = [];
@@ -350,6 +395,7 @@ this.error = null;
 this.fetchLogs(false);
 },
 onFilterChange() {
+this.cancelInflight();
 this.nextCursor = '';
 this.hasMore = false;
 this.fetchLogs(false);
@@ -403,11 +449,18 @@ this.pollTimer = null;
 },
 async fetchLogs(appendMode = false) {
 if (!this.selectedSource) return;
+const seq = ++fetchSeq;
+const sourceAtStart = this.selectedSource;
+if (fetchAbort) {
+fetchAbort.abort();
+}
+const controller = new AbortController();
+fetchAbort = controller;
 this.loading = true;
 this.error = null;
 try {
 const limitVal = this.limit || 50;
-let url = '/api/v1/logs?source=' + encodeURIComponent(this.selectedSource) + '&limit=' + encodeURIComponent(limitVal);
+let url = '/api/v1/logs?source=' + encodeURIComponent(sourceAtStart) + '&limit=' + encodeURIComponent(limitVal);
 if (this.query) {
 url += '&q=' + encodeURIComponent(this.query);
 if (this.regex) {
@@ -443,7 +496,8 @@ url += '&from=' + encodeURIComponent(fromDate.toISOString());
 if (appendMode && this.nextCursor) {
 url += '&cursor=' + encodeURIComponent(this.nextCursor);
 }
-const res = await appStore.apiFetch(url);
+const res = await appStore.apiFetch(url, { signal: controller.signal });
+if (seq !== fetchSeq || this.selectedSource !== sourceAtStart) return;
 const newEntries = (res && res.entries) || [];
 const meta = extractLogsMeta(res);
 this.hasMore = meta.hasMore;
@@ -451,6 +505,11 @@ this.nextCursor = meta.nextCursor;
 this.scannedBlocks = meta.scannedBlocks;
 this.fromCache = meta.fromCache;
 if (appendMode) {
+if (this.entries.length >= MAX_LOG_ENTRIES) {
+this.hasMore = false;
+this.nextCursor = '';
+return;
+}
 const seen = new Set(this.entries.map(e => e.id));
 for (let i = 0; i < newEntries.length; i++) {
 if (!seen.has(newEntries[i].id)) {
@@ -459,13 +518,21 @@ seen.add(newEntries[i].id);
 }
 }
 sortLatestFirst(this.entries);
+if (this.entries.length > MAX_LOG_ENTRIES) {
+this.entries = this.entries.slice(0, MAX_LOG_ENTRIES);
+this.hasMore = false;
+this.nextCursor = '';
+}
 } else {
 this.entries = sortLatestFirst(newEntries);
 }
 } catch (e) {
+if ((e && e.name === 'AbortError') || seq !== fetchSeq) return;
 this.error = e.message;
 } finally {
+if (seq === fetchSeq) {
 this.loading = false;
+}
 }
 },
 async pollLatest() {
@@ -477,14 +544,21 @@ return;
 }
 }
 this.pollInflight = true;
-try {
-let url = '/api/v1/logs?source=' + encodeURIComponent(this.selectedSource) + '&limit=50';
-if (this.query) {
-url += '&q=' + encodeURIComponent(this.query);
-if (this.regex) url += '&regex=true';
+const seq = ++pollSeq;
+const sourceAtStart = this.selectedSource;
+if (pollAbort) {
+pollAbort.abort();
 }
-if (this.level) url += '&level=' + encodeURIComponent(this.level);
-if (this.stream) url += '&stream=' + encodeURIComponent(this.stream);
+const controller = new AbortController();
+pollAbort = controller;
+try {
+let baseUrl = '/api/v1/logs?source=' + encodeURIComponent(sourceAtStart) + '&limit=200';
+if (this.query) {
+baseUrl += '&q=' + encodeURIComponent(this.query);
+if (this.regex) baseUrl += '&regex=true';
+}
+if (this.level) baseUrl += '&level=' + encodeURIComponent(this.level);
+if (this.stream) baseUrl += '&stream=' + encodeURIComponent(this.stream);
 let addedFromParam = false;
 if (this.entries.length > 0) {
 const newestMs = Date.parse(this.entries[0] && this.entries[0].ts);
@@ -498,7 +572,7 @@ const rangeFromMs = Date.now() - durSec * 1000;
 finalFromMs = Math.max(pollFromMs, rangeFromMs);
 }
 }
-url += '&from=' + encodeURIComponent(new Date(finalFromMs).toISOString());
+baseUrl += '&from=' + encodeURIComponent(new Date(finalFromMs).toISOString());
 addedFromParam = true;
 }
 }
@@ -507,41 +581,61 @@ if (this.timeRange === 'custom') {
 if (this.timeFrom) {
 const fromDate = new Date(this.timeFrom);
 if (!isNaN(fromDate.getTime())) {
-url += '&from=' + encodeURIComponent(fromDate.toISOString());
+baseUrl += '&from=' + encodeURIComponent(fromDate.toISOString());
 }
 }
 } else if (this.timeRange) {
 const durSec = this.parseDurationSeconds(this.timeRange);
 if (durSec > 0) {
 const fromDate = new Date(Date.now() - durSec * 1000);
-url += '&from=' + encodeURIComponent(fromDate.toISOString());
+baseUrl += '&from=' + encodeURIComponent(fromDate.toISOString());
 }
 }
 }
-const res = await appStore.apiFetch(url);
-const latestEntries = (res && res.entries) || [];
-if (latestEntries.length === 0) return;
-if (this.entries.length === 0) {
+// shortcut: fills at most MAX_POLL_PAGES x 200 lines per tick; faster sources can still lose lines until poll cursors are server-driven.
+let cursor = '';
+let page = 0;
+const fetched = [];
+let firstMeta = null;
+while (page < MAX_POLL_PAGES) {
+const pageUrl = cursor ? (baseUrl + '&cursor=' + encodeURIComponent(cursor)) : baseUrl;
+const res = await appStore.apiFetch(pageUrl, { signal: controller.signal });
+if (seq !== pollSeq || this.selectedSource !== sourceAtStart) return;
 const meta = extractLogsMeta(res);
-this.entries = sortLatestFirst(latestEntries);
-this.nextCursor = meta.nextCursor;
-this.hasMore = meta.hasMore;
-this.scannedBlocks = meta.scannedBlocks;
-this.fromCache = meta.fromCache;
+if (!firstMeta) firstMeta = meta;
+const pageEntries = (res && res.entries) || [];
+for (let i = 0; i < pageEntries.length; i++) {
+fetched.push(pageEntries[i]);
+}
+if (!meta.hasMore || !meta.nextCursor || pageEntries.length === 0) {
+break;
+}
+cursor = meta.nextCursor;
+page++;
+}
+if (fetched.length === 0) return;
+if (this.entries.length === 0) {
+this.entries = sortLatestFirst(fetched);
+this.nextCursor = firstMeta ? firstMeta.nextCursor : '';
+this.hasMore = firstMeta ? firstMeta.hasMore : false;
+this.scannedBlocks = firstMeta ? firstMeta.scannedBlocks : 0;
+this.fromCache = firstMeta ? firstMeta.fromCache : false;
 return;
 }
 const existingIDs = new Set(this.entries.map(e => e.id));
 const toAdd = [];
-for (let i = 0; i < latestEntries.length; i++) {
-if (!existingIDs.has(latestEntries[i].id)) {
-toAdd.push(latestEntries[i]);
-existingIDs.add(latestEntries[i].id);
+for (let i = 0; i < fetched.length; i++) {
+if (!existingIDs.has(fetched[i].id)) {
+toAdd.push(fetched[i]);
+existingIDs.add(fetched[i].id);
 }
 }
 if (toAdd.length > 0) {
 this.entries = sortLatestFirst(toAdd.concat(this.entries));
-if (this.entries.length > 2000) {
-this.entries = this.entries.slice(0, 2000);
+if (this.entries.length > MAX_LOG_ENTRIES) {
+this.entries = this.entries.slice(0, MAX_LOG_ENTRIES);
+this.nextCursor = '';
+this.hasMore = false;
 }
 this.newLogsCount = toAdd.length;
 if (this.newLogsTimer) clearTimeout(this.newLogsTimer);
@@ -551,11 +645,18 @@ this.newLogsTimer = null;
 }, 2500);
 }
 } catch (e) {
+if (e && e.name === 'AbortError') return;
 } finally {
+if (seq === pollSeq) {
 this.pollInflight = false;
+}
 }
 },
 loadOlder() {
+if (this.entries.length >= MAX_LOG_ENTRIES) {
+this.hasMore = false;
+return;
+}
 if (this.hasMore && !this.loading) {
 this.fetchLogs(true);
 }

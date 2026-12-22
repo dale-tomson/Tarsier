@@ -143,6 +143,9 @@ throw new Error(errMsg);
 }
 return data;
 } catch (err) {
+if (err && err.name === 'AbortError') {
+throw err;
+}
 if (err.message !== 'Unauthorized') {
 this.toast.show(err.message, 'error');
 }
