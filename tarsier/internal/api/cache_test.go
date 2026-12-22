@@ -214,3 +214,60 @@ func TestQueryCache_HeapAllocBound(t *testing.T) {
 		t.Fatalf("unexpected order slice dimensions: len=%d cap=%d maxSize=%d", orderLen, orderCap, c.maxSize)
 	}
 }
+
+func TestSingleflight_PanicCleanup(t *testing.T) {
+	var g singleflightGroup
+	_, err := g.Do("k", func() ([]byte, error) { panic("boom") })
+	if err == nil {
+		t.Fatal("expected error from panicking fn")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		val, err := g.Do("k", func() ([]byte, error) { return []byte("ok"), nil })
+		if err != nil || string(val) != "ok" {
+			t.Errorf("subsequent Do = %q, %v; want ok, nil", val, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subsequent Do deadlocked on key after panic")
+	}
+}
+
+func TestQueryCache_InvalidateDuringInflightCompute(t *testing.T) {
+	c := NewQueryCache(16, time.Minute)
+	started := make(chan struct{})
+	proceed := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		_, err := c.GetOrCompute("k", func() ([]byte, error) {
+			close(started)
+			<-proceed
+			return []byte("stale"), nil
+		})
+		if err != nil {
+			t.Errorf("first GetOrCompute: %v", err)
+		}
+	}()
+
+	<-started
+	c.Invalidate()
+	close(proceed)
+	<-done
+
+	if got := c.Len(); got != 0 {
+		t.Fatalf("cache Len = %d after Invalidate during compute, want 0", got)
+	}
+	val, err := c.GetOrCompute("k", func() ([]byte, error) { return []byte("fresh"), nil })
+	if err != nil {
+		t.Fatalf("second GetOrCompute: %v", err)
+	}
+	if string(val) != "fresh" {
+		t.Errorf("second GetOrCompute = %q, want fresh", val)
+	}
+}

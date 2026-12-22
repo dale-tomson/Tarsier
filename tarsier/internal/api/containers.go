@@ -126,7 +126,9 @@ func (s *Server) isDockerConnected() bool {
 func (s *Server) handleContainersList(w http.ResponseWriter, r *http.Request) {
 	cacheKey := "GET:/api/v1/containers"
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryContainersList(r.Context())
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryContainersList(computeCtx)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -306,7 +308,9 @@ func (s *Server) handleContainerDetail(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := fmt.Sprintf("GET:/api/v1/containers/%s?days=%d", name, days)
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryContainerDetail(r.Context(), name, days)
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryContainerDetail(computeCtx, name, days)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -405,6 +409,11 @@ func (s *Server) queryContainerDetail(ctx context.Context, name string, days int
 			}
 			if p, ok := latest["mem_limit"]; ok {
 				item.Metrics.MemLimit = int64(p.Value)
+			}
+			if p, ok := latest["mem_pct"]; ok {
+				item.Metrics.MemPct = p.Value
+			} else if item.Metrics.MemLimit > 0 {
+				item.Metrics.MemPct = (float64(item.Metrics.MemUsed) / float64(item.Metrics.MemLimit)) * 100.0
 			}
 			if p, ok := latest["net_rx_bps"]; ok {
 				item.Metrics.NetRxBps = p.Value
