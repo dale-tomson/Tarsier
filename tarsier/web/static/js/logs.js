@@ -246,6 +246,14 @@ this.selectSource(list[idx]);
 }
 },
 mounted() {
+if (this.boundKeyHandler) {
+window.removeEventListener('keydown', this.boundKeyHandler);
+this.boundKeyHandler = null;
+}
+if (this.boundDocClickHandler) {
+document.removeEventListener('click', this.boundDocClickHandler);
+this.boundDocClickHandler = null;
+}
 this.loadSources();
 if (this.polling) {
 this.startPolling();

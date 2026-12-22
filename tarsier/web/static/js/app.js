@@ -275,15 +275,13 @@ window.containersView.stopRefreshTimer();
 }
 });
 window.addEventListener('hashchange', () => {
+const prevRoute = store.route;
 const parsed = parseHash();
 store.route = parsed.route;
 store.routeParams = parsed.params;
 if (store.authenticated) {
 if (store.route === 'settings') {
 store.loadSettings();
-if (window.settingsView && window.settingsView.mounted) {
-window.settingsView.mounted();
-}
 } else if (store.route === 'containers' || store.route === 'overview') {
 if (window.containersView && window.containersView.refresh) {
 window.containersView.refresh();
@@ -298,12 +296,8 @@ const cName = parsed.params.container;
 if (cName) {
 store.selectedLogSource = 'container:' + cName;
 }
-if (window.logsView && window.logsView.mounted) {
-window.logsView.mounted();
-}
-} else if (store.route === 'alerts') {
-if (window.alertsView && window.alertsView.mounted) {
-window.alertsView.mounted();
+if (prevRoute === 'logs' && window.logsView && window.logsView.loadSources) {
+window.logsView.loadSources();
 }
 }
 }
