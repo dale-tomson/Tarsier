@@ -13,14 +13,14 @@ func TestDetectTimestamp_GoldenCorpus(t *testing.T) {
 	refReadTime := time.Date(2026, 10, 16, 12, 0, 0, 0, utc).UnixNano()
 
 	type testCase struct {
-		name       string
-		line       string
-		readTime   int64
-		dockerTS   int64
-		isDocker   bool
-		tz         *time.Location
-		ambiguity  int8
-		expectedTS int64
+		name        string
+		line        string
+		readTime    int64
+		dockerTS    int64
+		isDocker    bool
+		tz          *time.Location
+		ambiguity   int8
+		expectedTS  int64
 		expectedSrc model.TimestampSource
 	}
 
@@ -492,6 +492,10 @@ func TestDetectTimestamp_GoldenCorpus(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			detector := NewSourceDetector(tc.tz, 4096)
+			// The golden corpus spans multiple years to exercise parsing, not the production plausibility window.
+			const wideWindow int64 = 10 * 365 * 24 * int64(time.Hour)
+			detector.maxPastAge = wideWindow
+			detector.maxFutureSkew = wideWindow
 			if tc.ambiguity != 0 {
 				detector.dayFirstAmbiguity = tc.ambiguity
 			}
@@ -571,7 +575,7 @@ func TestDetectTimestamp_FalsePositiveTraps(t *testing.T) {
 
 	t.Run("AmbiguousDateSettlement", func(t *testing.T) {
 		detector := NewSourceDetector(utc, 4096)
-		ambiguousLine := []byte("04/05/2026 12:00:00 test event")
+		ambiguousLine := []byte("11/10/2026 12:00:00 test event")
 
 		// 1. Initial unsettled: should reject ambiguous date and fall back to ReadTime
 		res1 := detector.DetectTimestamp(DetectInput{
@@ -583,7 +587,7 @@ func TestDetectTimestamp_FalsePositiveTraps(t *testing.T) {
 		}
 
 		// 2. Unambiguous line arrives establishing DD/MM format (part1 = 16 > 12)
-		unambiguousLine := []byte("16/05/2026 12:00:00 establishing dd/mm")
+		unambiguousLine := []byte("16/10/2026 12:00:00 establishing dd/mm")
 		res2 := detector.DetectTimestamp(DetectInput{
 			Line:       unambiguousLine,
 			ReadTimeNS: refReadTime,
@@ -603,9 +607,9 @@ func TestDetectTimestamp_FalsePositiveTraps(t *testing.T) {
 		if res3.TSSrc != model.TimestampSourceLine {
 			t.Fatalf("expected previously ambiguous line to parse now, got TSSrc=%v", res3.TSSrc)
 		}
-		expectedTS := time.Date(2026, 5, 4, 12, 0, 0, 0, utc).UnixNano()
+		expectedTS := time.Date(2026, 10, 11, 12, 0, 0, 0, utc).UnixNano()
 		if res3.TS != expectedTS {
-			t.Errorf("expected 2026-05-04, got %v", time.Unix(0, res3.TS).UTC())
+			t.Errorf("expected 2026-10-11, got %v", time.Unix(0, res3.TS).UTC())
 		}
 	})
 
@@ -676,7 +680,7 @@ func TestDetectTimestamp_FalsePositiveTraps(t *testing.T) {
 		}
 
 		// Switch format to JSON: should detect cleanly from full scanner list
-		jsonLine := []byte(`{"ts": 1760579232, "msg": "now json format"}`)
+		jsonLine := []byte(`{"ts": "2026-10-16T03:48:12Z", "msg": "now json format"}`)
 		resJSON := detector.DetectTimestamp(DetectInput{
 			Line:       jsonLine,
 			ReadTimeNS: refReadTime + int64(60*time.Second),
@@ -758,4 +762,179 @@ func BenchmarkDetectTimestamp_FastPath(t *testing.B) {
 			})
 		}
 	})
+}
+
+func TestDetectTimestamp_PlausibilityWindow(t *testing.T) {
+	utc := time.UTC
+	readTime := time.Date(2026, 12, 19, 12, 0, 0, 0, utc).UnixNano()
+	mustRFC := func(v string) int64 {
+		ts, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ts.UnixNano()
+	}
+
+	cases := []struct {
+		name        string
+		line        string
+		expectedTS  int64
+		expectedSrc model.TimestampSource
+	}{
+		{
+			name:        "SixDaysPastAccepted",
+			line:        "2026-12-13T12:00:00Z six days ago",
+			expectedTS:  mustRFC("2026-12-13T12:00:00Z"),
+			expectedSrc: model.TimestampSourceLine,
+		},
+		{
+			name:        "ThirtyMinutesFutureAccepted",
+			line:        "2026-12-19T12:30:00Z slight future skew",
+			expectedTS:  mustRFC("2026-12-19T12:30:00Z"),
+			expectedSrc: model.TimestampSourceLine,
+		},
+		{
+			name:        "EightDaysPastRejected",
+			line:        "2026-12-11T12:00:00Z too old",
+			expectedTS:  readTime,
+			expectedSrc: model.TimestampSourceReadTime,
+		},
+		{
+			name:        "Year2005Rejected",
+			line:        "2005-06-01T00:00:00Z ancient",
+			expectedTS:  readTime,
+			expectedSrc: model.TimestampSourceReadTime,
+		},
+		{
+			name:        "ThreeHoursFutureRejected",
+			line:        "2026-12-19T15:00:00Z too far ahead",
+			expectedTS:  readTime,
+			expectedSrc: model.TimestampSourceReadTime,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			detector := NewSourceDetector(utc, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(tc.line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != tc.expectedSrc || res.TS != tc.expectedTS {
+				t.Fatalf("got src=%v ts=%d, want src=%v ts=%d", res.TSSrc, res.TS, tc.expectedSrc, tc.expectedTS)
+			}
+		})
+	}
+
+	t.Run("RejectedFallsBackToDockerTS", func(t *testing.T) {
+		detector := NewSourceDetector(utc, 4096)
+		dockerTS := readTime - int64(time.Second)
+		res := detector.DetectTimestamp(DetectInput{
+			Line:       []byte("2026-12-11T12:00:00Z too old"),
+			ReadTimeNS: readTime,
+			DockerTSNS: dockerTS,
+			IsDocker:   true,
+		})
+		if res.TSSrc != model.TimestampSourceDocker || res.TS != dockerTS {
+			t.Fatalf("got src=%v ts=%d, want Docker %d", res.TSSrc, res.TS, dockerTS)
+		}
+	})
+
+	t.Run("RejectedFallsBackToCarried", func(t *testing.T) {
+		detector := NewSourceDetector(utc, 4096)
+		first := detector.DetectTimestamp(DetectInput{
+			Line:       []byte("2026-12-19T11:59:59Z first line"),
+			ReadTimeNS: readTime - int64(time.Second),
+		})
+		if first.TSSrc != model.TimestampSourceLine {
+			t.Fatalf("first line src=%v, want line", first.TSSrc)
+		}
+		res := detector.DetectTimestamp(DetectInput{
+			Line:       []byte("2005-06-01T00:00:00Z implausible continuation"),
+			ReadTimeNS: readTime,
+		})
+		if res.TSSrc != model.TimestampSourceCarried || res.TS != first.TS {
+			t.Fatalf("got src=%v ts=%d, want Carried %d", res.TSSrc, res.TS, first.TS)
+		}
+	})
+}
+
+func TestDetectTimestamp_ISO8601TrailingZones(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	readTime := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC).UnixNano()
+	mustUTC := func(v string) int64 {
+		ts, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ts.UnixNano()
+	}
+	istLocal := mustUTC("2026-12-19T03:47:12+05:30")
+	cases := []struct {
+		name string
+		line string
+		want int64
+	}{
+		{name: "SpaceUTC", line: "2026-12-19 03:47:12 UTC msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "SpaceGMT", line: "2026-12-19 03:47:12 GMT msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "AttachedZ", line: "2026-12-19 03:47:12Z msg", want: mustUTC("2026-12-19T03:47:12Z")},
+		{name: "GETIsNotGMT", line: "2026-12-19 03:47:12 GET /health", want: istLocal},
+		{name: "UTCfooRejected", line: "2026-12-19 03:47:12 UTCfoo", want: istLocal},
+		{name: "GMT2Rejected", line: "2026-12-19 03:47:12 GMT2", want: istLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			detector := NewSourceDetector(ist, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(tc.line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceLine || res.TS != tc.want {
+				t.Fatalf("got src=%v ts=%d (%v), want line %d (%v)", res.TSSrc, res.TS, time.Unix(0, res.TS).UTC(), tc.want, time.Unix(0, tc.want).UTC())
+			}
+		})
+	}
+}
+
+func TestDetectTimestamp_EpochDelimiterGuard(t *testing.T) {
+	readTime := time.Date(2023, 11, 14, 22, 14, 0, 0, time.UTC).UnixNano()
+	epochSec := int64(1700000000) * 1e9
+
+	rejected := []string{
+		"1700000000-request started",
+		"1700000000000000_span_id",
+		"1700000000/200",
+		"1700000000:foo",
+	}
+	for _, line := range rejected {
+		t.Run("Reject_"+line, func(t *testing.T) {
+			detector := NewSourceDetector(time.UTC, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceReadTime || res.TS != readTime {
+				t.Fatalf("got src=%v ts=%d, want ReadTime %d", res.TSSrc, res.TS, readTime)
+			}
+		})
+	}
+
+	accepted := []struct {
+		line string
+		want int64
+	}{
+		{line: "1700000000 started", want: epochSec},
+		{line: "1700000000.123 msg", want: epochSec + 123000000},
+	}
+	for _, tc := range accepted {
+		t.Run("Accept_"+tc.line, func(t *testing.T) {
+			detector := NewSourceDetector(time.UTC, 4096)
+			res := detector.DetectTimestamp(DetectInput{
+				Line:       []byte(tc.line),
+				ReadTimeNS: readTime,
+			})
+			if res.TSSrc != model.TimestampSourceLine || res.TS != tc.want {
+				t.Fatalf("got src=%v ts=%d, want Line %d", res.TSSrc, res.TS, tc.want)
+			}
+		})
+	}
 }

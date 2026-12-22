@@ -3,6 +3,8 @@ package logs
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -142,5 +144,44 @@ func TestLogIngestor_ShutdownDrainsQueue(t *testing.T) {
 
 	if evaluator.called.Load() != 15 {
 		t.Errorf("expected all 15 queued lines to be processed on shutdown, got %d", evaluator.called.Load())
+	}
+}
+
+func TestLogIngestor_WriteErrorsCounted(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1"), []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	chunkMgr, err := NewChunkWriterManager(ChunkWriterConfig{
+		BaseDir:          dir,
+		BlockTargetBytes: 100,
+		FlushInterval:    time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chunkMgr.Close(context.Background())
+
+	ing := NewLogIngestor(LogIngestorConfig{
+		ChunkWriter: chunkMgr,
+		QueueCap:    10,
+	})
+	now := time.Now().UTC()
+	for i := 0; i < 2; i++ {
+		if !ing.PushLog(model.LogEntry{
+			SourceID:  "1",
+			Timestamp: now,
+			Message:   make([]byte, 120),
+		}) {
+			t.Fatal("push failed")
+		}
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ing.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	if ing.WriteErrors() == 0 {
+		t.Fatal("expected ingestor to count chunk write errors")
 	}
 }

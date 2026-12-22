@@ -15,8 +15,10 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/docker"
+	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/metrics"
 	"github.com/dale-tomson/Tarsier/internal/model"
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestParseDurationOrDefault(t *testing.T) {
@@ -317,5 +319,63 @@ func TestWarnInsecureListen(t *testing.T) {
 		if (got != "") != tc.want {
 			t.Errorf("warnInsecureListen(%q, %q) = %q, want warning=%v", tc.listen, tc.baseURL, got, tc.want)
 		}
+	}
+}
+
+func TestBootstrapLogs_RunsStartupRepair(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "logs", "1")
+	if err := os.MkdirAll(srcDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	raw := make([]byte, logs.BlockHeaderSize)
+	raw = logs.EncodeRecord(raw, model.LogEntry{
+		Timestamp: baseTime,
+		SourceID:  "1",
+		Level:     model.LevelInfo,
+		Message:   []byte("unindexed startup block"),
+	})
+	logs.EncodeBlockHeader(raw[:logs.BlockHeaderSize], 1, uint32(len(raw)))
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := enc.EncodeAll(raw, nil)
+	enc.Close()
+	if err := os.WriteFile(filepath.Join(srcDir, "2026-11-15.chunk"), compressed, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{Path: tmp},
+		Cache:   config.CacheConfig{MaxSources: 10, LogTailLines: 50},
+	}
+	sub, cleanup, err := bootstrapLogs(context.Background(), cfg, nil, nil)
+	if err != nil {
+		t.Fatalf("bootstrapLogs failed: %v", err)
+	}
+	defer cleanup()
+
+	idxInfo, err := os.Stat(filepath.Join(srcDir, "2026-11-15.idx"))
+	if err != nil {
+		t.Fatalf("expected repaired idx file: %v", err)
+	}
+	if idxInfo.Size() != logs.IndexRecordSize {
+		t.Fatalf("idx size: got %d, want %d", idxInfo.Size(), logs.IndexRecordSize)
+	}
+
+	res, err := sub.logEngine.Search(context.Background(), logs.LogQuery{
+		SourceID: 1,
+		FromTS:   baseTime.UnixNano() - int64(time.Hour),
+		ToTS:     baseTime.UnixNano() + int64(time.Hour),
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if len(res.Entries) != 1 || res.Entries[0].Line != "unindexed startup block" {
+		t.Fatalf("expected repaired block to be searchable, got %+v", res.Entries)
 	}
 }

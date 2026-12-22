@@ -87,7 +87,10 @@ func NewLogQueryEngine(cfg LogQueryEngineConfig) (*LogQueryEngine, error) {
 		cfg.IndexReader = NewIndexReader(cfg.BaseDir)
 	}
 
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxWindow(1<<20))
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderMaxWindow(1<<20),
+		zstd.WithDecoderMaxMemory(4<<20),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create zstd decoder: %w", err)
 	}
@@ -131,15 +134,23 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 	cursorTS := q.CursorTS
 	cursorTie := q.CursorTie
 	isMemCursor := false
+	keysetCursor := q.Cursor != "" || q.CursorTS != 0 || q.CursorTie != 0
+	var posCursor parsedCursor
 
 	if q.Cursor != "" {
-		cTS, cTie, isMem, cErr := DecodeCursor(q.Cursor)
+		pc, cErr := decodeCursor(q.Cursor)
 		if cErr != nil {
 			return LogQueryResult{}, cErr
 		}
-		cursorTS = cTS
-		cursorTie = cTie
-		isMemCursor = isMem
+		if pc.positional {
+			posCursor = pc
+			keysetCursor = false
+		} else {
+			cursorTS = pc.ts
+			cursorTie = pc.tie
+			isMemCursor = pc.isMem
+			keysetCursor = true
+		}
 	}
 
 	var results []LogRecord
@@ -155,12 +166,13 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			ToTS:      q.ToTS,
 			BeforeTS:  cursorTS,
 			BeforeSeq: cursorTie,
+			HasBefore: keysetCursor,
 			Limit:     limit + 1, // Read 1 extra to check HasMore
 		})
 
 		for _, te := range tailRes.Entries {
 			results = append(results, LogRecord{
-				ID:       fmt.Sprintf("mem:%d", te.Seq),
+				ID:       fmt.Sprintf("mem:%d:%d", te.Epoch, te.Seq),
 				SourceID: te.SourceID,
 				TS:       te.TS,
 				TSSrc:    te.TSSrc,
@@ -175,7 +187,10 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		if len(results) > limit {
 			trimmed := results[:limit]
 			last := trimmed[len(trimmed)-1]
-			seq, _ := strconv.ParseUint(last.ID[4:], 10, 64)
+			seq := uint64(0)
+			if colon := strings.LastIndexByte(last.ID, ':'); colon >= 0 {
+				seq, _ = strconv.ParseUint(last.ID[colon+1:], 10, 64)
+			}
 			return LogQueryResult{
 				Entries:       trimmed,
 				NextCursor:    EncodeCursor(last.TS, seq, true),
@@ -207,31 +222,22 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 
 	// Effective ToTS for disk query
 	effectiveToTS := q.ToTS
-	if len(results) > 0 {
-		lastMem := results[len(results)-1]
-		if effectiveToTS == 0 || lastMem.TS < effectiveToTS {
-			effectiveToTS = lastMem.TS
+	seamActive := len(results) > 0
+	var seamTS int64
+	var seamCounts map[tailLineKey]int
+	if seamActive {
+		seamTS = results[len(results)-1].TS
+		if effectiveToTS == 0 || seamTS < effectiveToTS {
+			effectiveToTS = seamTS
 		}
-		cursorTS = lastMem.TS
-		cursorTie = 0
-		isMemCursor = true
+		if e.tailCache != nil {
+			seamCounts = e.tailCache.snapshotAtTS(q.SourceID, seamTS)
+		}
 	}
 
 	var streamMask uint8
 	if q.Stream != model.StreamNA {
 		streamMask = 1 << uint8(q.Stream)
-	}
-
-	candidates, err := e.indexReader.SearchBlocks(BlockQuery{
-		SourceID:   q.SourceID,
-		FromTS:     q.FromTS,
-		ToTS:       effectiveToTS,
-		MinLevel:   q.MinLevel,
-		StreamMask: streamMask,
-		Descending: true, // newest block first
-	})
-	if err != nil {
-		return LogQueryResult{}, fmt.Errorf("search blocks: %w", err)
 	}
 
 	scannedBlocks := 0
@@ -251,9 +257,22 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 	compBuf := *compPtr
 	defer e.compPool.Put(compPtr)
 
-	for _, cand := range candidates {
+	iterErr := e.indexReader.IterBlocks(BlockQuery{
+		SourceID:   q.SourceID,
+		FromTS:     q.FromTS,
+		ToTS:       effectiveToTS,
+		MinLevel:   q.MinLevel,
+		StreamMask: streamMask,
+		Descending: true, // newest block first
+	}, func(cand CandidateBlock) (bool, error) {
 		if ctx.Err() != nil {
-			return LogQueryResult{}, ctx.Err()
+			return false, ctx.Err()
+		}
+
+		if posCursor.positional {
+			if cand.Date > posCursor.date || (cand.Date == posCursor.date && cand.Meta.FileOffset > posCursor.offset) {
+				return true, nil
+			}
 		}
 
 		scannedBlocks++
@@ -267,13 +286,16 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			chunkPath := filepath.Join(e.baseDir, strconv.FormatInt(q.SourceID, 10), cand.Date+".chunk")
 			f, oErr := os.Open(chunkPath)
 			if oErr != nil {
-				continue
+				return true, nil
 			}
 			currentChunkFile = f
 			currentChunkDate = cand.Date
 		}
 
 		// Read compressed block frame
+		if cand.Meta.CompressedLen == 0 || cand.Meta.CompressedLen > MaxCompressedBlockLen {
+			return true, nil
+		}
 		compLen := int(cand.Meta.CompressedLen)
 		if cap(compBuf) < compLen {
 			compBuf = make([]byte, compLen+4096)
@@ -282,19 +304,19 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		frameBytes := compBuf[:compLen]
 
 		if _, rErr := currentChunkFile.ReadAt(frameBytes, cand.Meta.FileOffset); rErr != nil {
-			continue
+			return true, nil
 		}
 
 		// Decompress block
 		decompBytes, decErr := e.dec.DecodeAll(frameBytes, rawBuf[:0])
-		if decErr != nil {
-			continue
+		if decErr != nil || len(decompBytes) > MaxUncompressedBlockLen {
+			return true, nil
 		}
 
 		// Parse records into slice of lightweight views
 		views, pErr := parseBlockRecordViews(decompBytes)
 		if pErr != nil {
-			continue
+			return true, nil
 		}
 
 		// Traverse records in reverse chronological order (newest -> oldest)
@@ -302,8 +324,12 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			rec := views[i]
 
 			// Keyset boundary check
-			recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
-			if cursorTS > 0 || cursorTie > 0 {
+			if posCursor.positional {
+				if cand.Date == posCursor.date && cand.Meta.FileOffset == posCursor.offset && rec.recIdx >= posCursor.recIdx {
+					continue
+				}
+			} else if !seamActive && keysetCursor {
+				recTie := (uint64(cand.Meta.FileOffset) << 20) | uint64(rec.recIdx)
 				if isMemCursor {
 					if rec.ts >= cursorTS {
 						continue
@@ -325,6 +351,9 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			if q.ToTS > 0 && rec.ts > q.ToTS {
 				continue
 			}
+			if seamActive && rec.ts > seamTS {
+				continue
+			}
 
 			// Level filter
 			if q.MinLevel > 0 && rec.level < q.MinLevel {
@@ -339,6 +368,19 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 			// Query matcher
 			if !matcher.Match(rec.lineBytes) {
 				continue
+			}
+
+			// Remove disk duplicates of every cache-resident line at the seam timestamp.
+			if seamActive && rec.ts == seamTS {
+				key := tailLineKey{level: rec.level, stream: rec.stream, line: string(rec.lineBytes)}
+				if count := seamCounts[key]; count > 0 {
+					if count == 1 {
+						delete(seamCounts, key)
+					} else {
+						seamCounts[key] = count - 1
+					}
+					continue
+				}
 			}
 
 			// Record passes all filters
@@ -360,8 +402,15 @@ func (e *LogQueryEngine) Search(ctx context.Context, q LogQuery) (LogQueryResult
 		}
 
 		if len(results) == limit+1 {
-			break
+			return false, nil
 		}
+		return true, nil
+	})
+	if iterErr != nil {
+		if errors.Is(iterErr, context.Canceled) || errors.Is(iterErr, context.DeadlineExceeded) {
+			return LogQueryResult{}, iterErr
+		}
+		return LogQueryResult{}, fmt.Errorf("search blocks: %w", iterErr)
 	}
 
 	hasMore := len(results) > limit
@@ -412,35 +461,40 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 		after = 100
 	}
 
-	// 1. If in-memory locator "mem:<seq>"
+	// 1. If in-memory locator "mem:<epoch>:<seq>"
 	if strings.HasPrefix(recordID, "mem:") {
-		seqStr := recordID[4:]
-		seq, err := strconv.ParseUint(seqStr, 10, 64)
-		if err == nil && e.tailCache != nil {
-			tailEntries, found := e.tailCache.QueryContext(sourceID, 0, seq, before, after)
-			if found {
-				records := make([]LogRecord, len(tailEntries))
-				targetIdx := -1
-				for i, te := range tailEntries {
-					records[i] = LogRecord{
-						ID:       fmt.Sprintf("mem:%d", te.Seq),
-						SourceID: te.SourceID,
-						TS:       te.TS,
-						TSSrc:    te.TSSrc,
-						Level:    te.Level,
-						LevelSrc: te.LevelSrc,
-						Stream:   te.Stream,
-						Line:     te.Line,
-					}
-					if te.Seq == seq {
-						targetIdx = i
-					}
-				}
-				if targetIdx >= 0 {
-					return records, targetIdx, nil
-				}
+		if e.tailCache == nil {
+			return nil, 0, ErrRecordNotFound
+		}
+		epoch, seq, ok := parseMemRecordID(recordID)
+		if !ok {
+			return nil, 0, ErrRecordNotFound
+		}
+		tailEntries, found := e.tailCache.QueryContextEpoch(sourceID, epoch, 0, seq, before, after)
+		if !found {
+			return nil, 0, ErrRecordNotFound
+		}
+		records := make([]LogRecord, len(tailEntries))
+		targetIdx := -1
+		for i, te := range tailEntries {
+			records[i] = LogRecord{
+				ID:       fmt.Sprintf("mem:%d:%d", te.Epoch, te.Seq),
+				SourceID: te.SourceID,
+				TS:       te.TS,
+				TSSrc:    te.TSSrc,
+				Level:    te.Level,
+				LevelSrc: te.LevelSrc,
+				Stream:   te.Stream,
+				Line:     te.Line,
+			}
+			if te.Seq == seq {
+				targetIdx = i
 			}
 		}
+		if targetIdx >= 0 {
+			return records, targetIdx, nil
+		}
+		return nil, 0, ErrRecordNotFound
 	}
 
 	// 2. Disk locator "<date>:<blockOffset>:<recIdx>"
@@ -491,15 +545,19 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 	}
 
 	// Determine start and end block indices to cover requested before/after window
+	targetBlock := blocks[targetBlockIdx]
 	startBlockIdx := targetBlockIdx
-	if targetRecIdx < before && targetBlockIdx > 0 {
-		startBlockIdx = targetBlockIdx - 1
+	beforeAvail := targetRecIdx
+	for startBlockIdx > 0 && beforeAvail < before {
+		startBlockIdx--
+		beforeAvail += int(blocks[startBlockIdx].RecordCount)
 	}
 
-	targetBlock := blocks[targetBlockIdx]
 	endBlockIdx := targetBlockIdx
-	if targetRecIdx+after >= int(targetBlock.RecordCount) && targetBlockIdx+1 < len(blocks) {
-		endBlockIdx = targetBlockIdx + 1
+	afterAvail := int(targetBlock.RecordCount) - 1 - targetRecIdx
+	for endBlockIdx+1 < len(blocks) && afterAvail < after {
+		endBlockIdx++
+		afterAvail += int(blocks[endBlockIdx].RecordCount)
 	}
 
 	chunkPath := filepath.Join(sourceDir, targetDate+".chunk")
@@ -514,6 +572,9 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 
 	for bIdx := startBlockIdx; bIdx <= endBlockIdx; bIdx++ {
 		blk := blocks[bIdx]
+		if blk.CompressedLen == 0 || blk.CompressedLen > MaxCompressedBlockLen {
+			return nil, 0, ErrCorruptBlock
+		}
 		frameBytes := make([]byte, blk.CompressedLen)
 		if _, rErr := fChunk.ReadAt(frameBytes, blk.FileOffset); rErr != nil {
 			return nil, 0, rErr
@@ -522,6 +583,9 @@ func (e *LogQueryEngine) ReadContext(ctx context.Context, sourceID int64, record
 		rawBytes, decErr := e.dec.DecodeAll(frameBytes, nil)
 		if decErr != nil {
 			return nil, 0, decErr
+		}
+		if len(rawBytes) > MaxUncompressedBlockLen {
+			return nil, 0, ErrCorruptBlock
 		}
 
 		entries, dErr := DecodeBlock(rawBytes, strconv.FormatInt(sourceID, 10))
@@ -576,7 +640,11 @@ func parseBlockRecordViews(raw []byte) ([]recordView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uint32(len(raw)) < uncompressedLen {
+	if uncompressedLen < BlockHeaderSize || uncompressedLen > MaxUncompressedBlockLen || len(raw) < int(uncompressedLen) {
+		return nil, ErrCorruptBlock
+	}
+	maxPossibleRecords := (uncompressedLen - BlockHeaderSize) / RecordHeaderSize
+	if recordCount > MaxBlockRecordCount || recordCount > maxPossibleRecords {
 		return nil, ErrCorruptBlock
 	}
 
@@ -759,19 +827,91 @@ func toLowerASCII(b []byte) []byte {
 	return out
 }
 
+func parseMemRecordID(id string) (epoch uint64, seq uint64, ok bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 || parts[0] != "mem" {
+		return 0, 0, false
+	}
+	epoch, err := strconv.ParseUint(parts[1], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	seq, err = strconv.ParseUint(parts[2], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return epoch, seq, true
+}
+
 func encodeRecordCursor(rec LogRecord) string {
 	if strings.HasPrefix(rec.ID, "mem:") {
-		seq, _ := strconv.ParseUint(rec.ID[4:], 10, 64)
+		seqStr := rec.ID
+		if colon := strings.LastIndexByte(rec.ID, ':'); colon >= 0 {
+			seqStr = rec.ID[colon+1:]
+		}
+		seq, _ := strconv.ParseUint(seqStr, 10, 64)
 		return EncodeCursor(rec.TS, seq, true)
 	}
 	parts := strings.Split(rec.ID, ":")
 	if len(parts) == 3 {
 		offset, _ := strconv.ParseInt(parts[1], 10, 64)
-		recIdx, _ := strconv.ParseUint(parts[2], 10, 32)
-		tie := (uint64(offset) << 20) | recIdx
-		return EncodeCursor(rec.TS, tie, false)
+		recIdx, _ := strconv.Atoi(parts[2])
+		return EncodeDiskCursor(parts[0], offset, recIdx)
 	}
 	return EncodeCursor(rec.TS, 0, false)
+}
+
+// EncodeDiskCursor encodes a positional disk pagination cursor for a record location.
+func EncodeDiskCursor(date string, offset int64, recIdx int) string {
+	raw := fmt.Sprintf("p:%s:%d:%d", date, offset, recIdx)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+type parsedCursor struct {
+	positional bool
+	isMem      bool
+	ts         int64
+	tie        uint64
+	date       string
+	offset     int64
+	recIdx     int
+	valid      bool
+}
+
+func decodeCursor(s string) (parsedCursor, error) {
+	if s == "" {
+		return parsedCursor{}, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return parsedCursor{}, fmt.Errorf("%w: invalid cursor encoding: %v", ErrInvalidQuery, err)
+	}
+	parts := strings.Split(string(raw), ":")
+	if len(parts) == 4 && parts[0] == "p" {
+		if !isValidDateString(parts[1]) {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor date", ErrInvalidQuery)
+		}
+		offset, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || offset < 0 {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor block offset", ErrInvalidQuery)
+		}
+		recIdx, err := strconv.Atoi(parts[3])
+		if err != nil || recIdx < 0 {
+			return parsedCursor{}, fmt.Errorf("%w: invalid cursor record index", ErrInvalidQuery)
+		}
+		return parsedCursor{
+			positional: true,
+			date:       parts[1],
+			offset:     offset,
+			recIdx:     recIdx,
+			valid:      true,
+		}, nil
+	}
+	ts, tie, isMem, err := DecodeCursor(s)
+	if err != nil {
+		return parsedCursor{}, err
+	}
+	return parsedCursor{isMem: isMem, ts: ts, tie: tie, valid: true}, nil
 }
 
 // EncodeCursor produces a compact URL-safe base64 string representing a pagination cursor.

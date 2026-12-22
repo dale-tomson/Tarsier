@@ -2,6 +2,7 @@ package logs
 
 import (
 	"context"
+	"log"
 	"sync"
 	"sync/atomic"
 
@@ -33,8 +34,9 @@ type LogIngestor struct {
 	evaluator   LogEvaluatorTap
 	queue       chan model.LogEntry
 
-	dropped  atomic.Uint64
-	ingested atomic.Uint64
+	dropped     atomic.Uint64
+	ingested    atomic.Uint64
+	writeErrors atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -87,6 +89,11 @@ func (ing *LogIngestor) IngestedLines() uint64 {
 	return ing.ingested.Load()
 }
 
+// WriteErrors returns the number of chunk writer failures observed by the ingestor.
+func (ing *LogIngestor) WriteErrors() uint64 {
+	return ing.writeErrors.Load()
+}
+
 // runWorker drains incoming log entries and distributes them to downstream components.
 func (ing *LogIngestor) runWorker() {
 	defer ing.wg.Done()
@@ -117,7 +124,10 @@ func (ing *LogIngestor) dispatch(entry model.LogEntry) {
 		ing.tailCache.Push(entry)
 	}
 	if ing.chunkWriter != nil {
-		_ = ing.chunkWriter.Write(entry)
+		if err := ing.chunkWriter.Write(entry); err != nil {
+			ing.writeErrors.Add(1)
+			log.Printf("[logs] write failed for source %s: %v", entry.SourceID, err)
+		}
 	}
 	if ing.evaluator != nil {
 		ing.evaluator.Enqueue(entry)

@@ -29,9 +29,27 @@ const (
 	MaxTailLimit = 1000
 )
 
+var (
+	ringEpochSeed = uint64(time.Now().UnixNano())
+	ringEpochSeq  atomic.Uint64
+)
+
+// nextRingEpoch allocates a process-unique ring epoch that changes across restarts.
+func nextRingEpoch() uint64 {
+	x := ringEpochSeed + ringEpochSeq.Add(1)*0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x ^= x >> 31
+	if x == 0 {
+		return 1
+	}
+	return x
+}
+
 // TailEntry represents a single stored log record in the in-memory ring buffer.
 type TailEntry struct {
-	Seq      uint64                // Monotonically increasing per-source sequence ID
+	Epoch    uint64 // Ring epoch allocated for the source episode
+	Seq      uint64 // Monotonically increasing per-source sequence ID
 	SourceID int64
 	TS       int64                 // Normalized UTC nanoseconds
 	TSSrc    model.TimestampSource // 0..3
@@ -44,6 +62,7 @@ type TailEntry struct {
 // SourceTailRing is a fixed-capacity thread-safe circular buffer for a single log source.
 type SourceTailRing struct {
 	mu         sync.RWMutex
+	epoch      uint64
 	sourceID   int64
 	capacity   int
 	entries    []TailEntry
@@ -59,6 +78,7 @@ func newSourceTailRing(sourceID int64, capacity int) *SourceTailRing {
 	}
 
 	return &SourceTailRing{
+		epoch:      nextRingEpoch(),
 		sourceID:   sourceID,
 		capacity:   capacity,
 		entries:    make([]TailEntry, capacity),
@@ -86,6 +106,7 @@ func (r *SourceTailRing) Push(entry model.LogEntry) TailEntry {
 	r.nextSeq++
 
 	te := TailEntry{
+		Epoch:    r.epoch,
 		Seq:      seq,
 		SourceID: r.sourceID,
 		TS:       ts,
@@ -120,6 +141,43 @@ func (r *SourceTailRing) Count() int {
 	return r.count
 }
 
+// tailLineKey identifies a log line together with its level and stream for seam deduplication.
+type tailLineKey struct {
+	level  model.Level
+	stream model.Stream
+	line   string
+}
+
+// snapshotAtTSLocked counts cached entries at ts by (level, stream, line) while holding ring.mu.
+func (r *SourceTailRing) snapshotAtTSLocked(ts int64) map[tailLineKey]int {
+	counts := make(map[tailLineKey]int)
+	for k := 0; k < r.count; k++ {
+		idx := (r.head - r.count + k + r.capacity*2) % r.capacity
+		e := r.entries[idx]
+		if e.TS == ts {
+			counts[tailLineKey{level: e.Level, stream: e.Stream, line: e.Line}]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	return counts
+}
+
+// snapshotAtTS returns a bounded multiset snapshot of cached entries at ts for sourceID.
+func (c *TailCache) snapshotAtTS(sourceID int64, ts int64) map[tailLineKey]int {
+	c.mu.RLock()
+	ring := c.rings[sourceID]
+	c.mu.RUnlock()
+	if ring == nil {
+		return nil
+	}
+
+	ring.mu.RLock()
+	defer ring.mu.RUnlock()
+	return ring.snapshotAtTSLocked(ts)
+}
+
 // TailQuery specifies filtering and cursor pagination options for hot tail reading.
 type TailQuery struct {
 	SourceID  int64
@@ -129,7 +187,8 @@ type TailQuery struct {
 	ToTS      int64        // 0 = unbounded
 	BeforeTS  int64        // Keyset pagination cursor: return entries strictly older than (BeforeTS, BeforeSeq)
 	BeforeSeq uint64
-	Limit     int // Default 200, clamped to 1..1000
+	HasBefore bool // True when a pagination cursor is active, even if BeforeTS and BeforeSeq are zero
+	Limit     int  // Default 200, clamped to 1..1000
 }
 
 // TailResult encapsulates the results of QueryTail.
@@ -159,6 +218,15 @@ func (r *SourceTailRing) queryTailLocked(q TailQuery) TailResult {
 	oldestIdx := (r.head - r.count + r.capacity) % r.capacity
 	oldestBuffered := r.entries[oldestIdx].TS
 
+	hasBefore := q.HasBefore || q.BeforeTS > 0 || q.BeforeSeq > 0
+	if hasBefore && q.BeforeTS == 0 && q.BeforeSeq == 0 {
+		return TailResult{
+			Entries:        nil,
+			HasMoreOlder:   false,
+			OldestBuffered: oldestBuffered,
+		}
+	}
+
 	out := make([]TailEntry, 0, min(limit, r.count))
 	hitLimit := false
 	remainingMatches := false
@@ -168,16 +236,13 @@ func (r *SourceTailRing) queryTailLocked(q TailQuery) TailResult {
 		idx := (r.head - 1 - k + r.capacity*2) % r.capacity
 		e := r.entries[idx]
 
-		// Keyset cursor filter: strictly older than (BeforeTS, BeforeSeq)
-		if q.BeforeTS > 0 || q.BeforeSeq > 0 {
-			if q.BeforeTS > 0 {
-				if e.TS > q.BeforeTS {
+		// Keyset cursor filter: sequence order matches ring order; use timestamp only when no sequence is set.
+		if hasBefore {
+			if q.BeforeSeq > 0 {
+				if e.Seq >= q.BeforeSeq {
 					continue
 				}
-				if e.TS == q.BeforeTS && q.BeforeSeq > 0 && e.Seq >= q.BeforeSeq {
-					continue
-				}
-			} else if q.BeforeSeq > 0 && e.Seq >= q.BeforeSeq {
+			} else if e.TS > q.BeforeTS {
 				continue
 			}
 		}
@@ -364,6 +429,24 @@ func (c *TailCache) QueryContext(sourceID int64, targetTS int64, targetSeq uint6
 
 	ring.mu.RLock()
 	defer ring.mu.RUnlock()
+	return ring.queryContextLocked(targetTS, targetSeq, before, after)
+}
+
+// QueryContextEpoch resolves context only against the source ring with the exact epoch.
+func (c *TailCache) QueryContextEpoch(sourceID int64, epoch uint64, targetTS int64, targetSeq uint64, before, after int) ([]TailEntry, bool) {
+	c.mu.RLock()
+	ring := c.rings[sourceID]
+	c.mu.RUnlock()
+
+	if ring == nil || ring.epoch != epoch {
+		return nil, false
+	}
+
+	ring.mu.RLock()
+	defer ring.mu.RUnlock()
+	if ring.epoch != epoch {
+		return nil, false
+	}
 	return ring.queryContextLocked(targetTS, targetSeq, before, after)
 }
 

@@ -229,6 +229,7 @@ func TestIndexManager_CrashRecoveryAndTornTail(t *testing.T) {
 
 	chunkCfg := ChunkWriterConfig{
 		BaseDir:          tmpDir,
+		Now:              func() time.Time { return time.Date(2026, 11, 15, 14, 0, 0, 0, time.UTC) },
 		BlockTargetBytes: 65536,
 		FlushInterval:    1 * time.Second,
 		ZstdLevel:        zstd.SpeedFastest,
@@ -351,10 +352,10 @@ func TestIndexManager_ReleaseFile(t *testing.T) {
 	defer mgr.Close()
 
 	meta := BlockMeta{
-		SourceID:   5,
-		Date:       "2026-11-15",
-		MinTS:      1,
-		MaxTS:      2,
+		SourceID:    5,
+		Date:        "2026-11-15",
+		MinTS:       1,
+		MaxTS:       2,
 		RecordCount: 1,
 	}
 	if err := mgr.AppendBlock(meta); err != nil {
@@ -420,5 +421,363 @@ func BenchmarkIndexReader_Search5000Blocks(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func encodeTestBlocks(t *testing.T, entriesPerBlock [][]model.LogEntry) [][]byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter failed: %v", err)
+	}
+	defer enc.Close()
+	blocks := make([][]byte, 0, len(entriesPerBlock))
+	for _, entries := range entriesPerBlock {
+		raw := make([]byte, BlockHeaderSize)
+		for _, e := range entries {
+			raw = EncodeRecord(raw, e)
+		}
+		EncodeBlockHeader(raw[:BlockHeaderSize], uint32(len(entries)), uint32(len(raw)))
+		blocks = append(blocks, enc.EncodeAll(raw, nil))
+	}
+	return blocks
+}
+
+func writeChunkAndIdx(t *testing.T, srcDir, date string, blocks [][]byte, indexed int) (int64, int64) {
+	t.Helper()
+	if err := os.MkdirAll(srcDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	var offset int64
+	var idxBytes []byte
+	for i, blk := range blocks {
+		if i < indexed {
+			meta := BlockMeta{
+				MinTS:         time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC).UnixNano(),
+				MaxTS:         time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC).UnixNano(),
+				FileOffset:    offset,
+				CompressedLen: uint32(len(blk)),
+				RecordCount:   1,
+			}
+			var rec [IndexRecordSize]byte
+			MarshalIndexRecord(&rec, meta)
+			idxBytes = append(idxBytes, rec[:]...)
+		}
+		offset += int64(len(blk))
+	}
+	chunkPath := filepath.Join(srcDir, date+".chunk")
+	if err := os.WriteFile(chunkPath, bytesConcat(blocks...), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if indexed > 0 {
+		if err := os.WriteFile(filepath.Join(srcDir, date+".idx"), idxBytes, 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return offset, int64(len(idxBytes))
+}
+
+func bytesConcat(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func searchBlockCount(t *testing.T, baseDir string, sourceID int64, ts int64) int {
+	t.Helper()
+	reader := NewIndexReader(baseDir)
+	res, err := reader.SearchBlocks(BlockQuery{
+		SourceID: sourceID,
+		FromTS:   ts - int64(time.Hour),
+		ToTS:     ts + int64(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SearchBlocks failed: %v", err)
+	}
+	return len(res)
+}
+
+func mapTestBlocks(baseTime time.Time) [][]model.LogEntry {
+	mk := func(offset int, msg string) model.LogEntry {
+		return model.LogEntry{
+			Timestamp: baseTime.Add(time.Duration(offset) * time.Second),
+			SourceID:  "1",
+			Level:     model.LevelInfo,
+			Message:   []byte(msg),
+		}
+	}
+	return [][]model.LogEntry{
+		{mk(0, "block one")},
+		{mk(1, "block two")},
+		{mk(2, "block three")},
+	}
+}
+
+func TestRepairAll_RecoversMultipleSourcesAndTornTail(t *testing.T) {
+	baseTime := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	date := "2026-11-15"
+
+	t.Run("multiple_sources_unindexed", func(t *testing.T) {
+		tmp := t.TempDir()
+		blocks := encodeTestBlocks(t, mapTestBlocks(baseTime)[:2])
+		for _, sid := range []string{"1", "2"} {
+			writeChunkAndIdx(t, filepath.Join(tmp, sid), date, blocks, 0)
+		}
+		checked, err := RepairAll(tmp)
+		if err != nil {
+			t.Fatalf("RepairAll error: %v", err)
+		}
+		if checked != 2 {
+			t.Fatalf("expected 2 checked files, got %d", checked)
+		}
+		for _, sid := range []int64{1, 2} {
+			idxInfo, err := os.Stat(filepath.Join(tmp, fmt.Sprintf("%d", sid), date+".idx"))
+			if err != nil {
+				t.Fatalf("source %d idx missing: %v", sid, err)
+			}
+			if idxInfo.Size() != 2*IndexRecordSize {
+				t.Fatalf("source %d idx size: got %d", sid, idxInfo.Size())
+			}
+			if got := searchBlockCount(t, tmp, sid, baseTime.UnixNano()); got != 2 {
+				t.Fatalf("source %d search blocks: got %d, want 2", sid, got)
+			}
+		}
+	})
+
+	t.Run("torn_partial_idx", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "1")
+		blocks := encodeTestBlocks(t, mapTestBlocks(baseTime)[:2])
+		writeChunkAndIdx(t, srcDir, date, blocks, 1)
+		f, err := os.OpenFile(filepath.Join(srcDir, date+".idx"), os.O_WRONLY|os.O_APPEND, 0640)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("1234567890")); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+
+		if _, err := RepairAll(tmp); err != nil {
+			t.Fatalf("RepairAll error: %v", err)
+		}
+		idxInfo, err := os.Stat(filepath.Join(srcDir, date+".idx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idxInfo.Size() != 2*IndexRecordSize {
+			t.Fatalf("idx size after repair: got %d, want %d", idxInfo.Size(), 2*IndexRecordSize)
+		}
+		if got := searchBlockCount(t, tmp, 1, baseTime.UnixNano()); got != 2 {
+			t.Fatalf("search blocks: got %d, want 2", got)
+		}
+	})
+
+	t.Run("idx_past_chunk_eof", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "1")
+		blocks := encodeTestBlocks(t, mapTestBlocks(baseTime)[:1])
+		writeChunkAndIdx(t, srcDir, date, blocks, 0)
+		meta := BlockMeta{
+			MinTS:         baseTime.UnixNano(),
+			MaxTS:         baseTime.UnixNano(),
+			FileOffset:    0,
+			CompressedLen: uint32(len(blocks[0]) + 100),
+			RecordCount:   1,
+		}
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, meta)
+		if err := os.WriteFile(filepath.Join(srcDir, date+".idx"), rec[:], 0640); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := RepairAll(tmp); err != nil {
+			t.Fatalf("RepairAll error: %v", err)
+		}
+		idxInfo, err := os.Stat(filepath.Join(srcDir, date+".idx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idxInfo.Size() != IndexRecordSize {
+			t.Fatalf("idx size: got %d, want %d", idxInfo.Size(), IndexRecordSize)
+		}
+		if got := searchBlockCount(t, tmp, 1, baseTime.UnixNano()); got != 1 {
+			t.Fatalf("search blocks: got %d, want 1", got)
+		}
+	})
+
+	t.Run("torn_chunk_trailing_bytes", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "1")
+		blocks := encodeTestBlocks(t, mapTestBlocks(baseTime)[:1])
+		validLen, _ := writeChunkAndIdx(t, srcDir, date, blocks, 0)
+		f, err := os.OpenFile(filepath.Join(srcDir, date+".chunk"), os.O_WRONLY|os.O_APPEND, 0640)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("trailing garbage bytes")); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+
+		if _, err := RepairAll(tmp); err != nil {
+			t.Fatalf("RepairAll error: %v", err)
+		}
+		chunkInfo, err := os.Stat(filepath.Join(srcDir, date+".chunk"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chunkInfo.Size() != validLen {
+			t.Fatalf("chunk size: got %d, want %d", chunkInfo.Size(), validLen)
+		}
+		if got := searchBlockCount(t, tmp, 1, baseTime.UnixNano()); got != 1 {
+			t.Fatalf("search blocks: got %d, want 1", got)
+		}
+	})
+}
+
+func TestRepairIfNeeded_ReadsTailWithoutFullFileLoad(t *testing.T) {
+	tmp := t.TempDir()
+	baseTime := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	date := "2026-11-15"
+	srcDir := filepath.Join(tmp, "7")
+
+	blocks := encodeTestBlocks(t, mapTestBlocks(baseTime))
+	_, _ = writeChunkAndIdx(t, srcDir, date, blocks, 2)
+
+	chunkPath := filepath.Join(srcDir, date+".chunk")
+	idxPath := filepath.Join(srcDir, date+".idx")
+	if err := RepairIfNeeded(chunkPath, idxPath); err != nil {
+		t.Fatalf("RepairIfNeeded failed: %v", err)
+	}
+
+	data, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 3*IndexRecordSize {
+		t.Fatalf("idx records: got %d, want 3", len(data)/IndexRecordSize)
+	}
+	first, _ := UnmarshalIndexRecord(data[0:IndexRecordSize])
+	second, _ := UnmarshalIndexRecord(data[IndexRecordSize : 2*IndexRecordSize])
+	third, _ := UnmarshalIndexRecord(data[2*IndexRecordSize : 3*IndexRecordSize])
+	if first.FileOffset != 0 || second.FileOffset != int64(len(blocks[0])) || third.FileOffset != int64(len(blocks[0])+len(blocks[1])) {
+		t.Fatalf("unexpected offsets: %d, %d, %d", first.FileOffset, second.FileOffset, third.FileOffset)
+	}
+	if got := searchBlockCount(t, tmp, 7, baseTime.UnixNano()); got != 3 {
+		t.Fatalf("search blocks: got %d, want 3", got)
+	}
+}
+
+func TestIndexManager_AppendErrorsCounter(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "9"), []byte("blocker"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewIndexManager(baseDir)
+	if err := mgr.AppendBlock(BlockMeta{SourceID: 9, Date: "2026-11-15"}); err == nil {
+		t.Fatal("expected AppendBlock error")
+	}
+	if got := mgr.AppendErrors(); got != 1 {
+		t.Fatalf("AppendErrors: got %d, want 1", got)
+	}
+}
+
+func TestSearchBlocks_OutOfOrderBlockTimestamps(t *testing.T) {
+	tmp := t.TempDir()
+	sourceID := int64(55)
+	date := "2026-11-15"
+	base := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC).UnixNano()
+	dir := filepath.Join(tmp, "55")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	metas := []BlockMeta{
+		{MinTS: base + int64(100*time.Second), MaxTS: base + int64(200*time.Second), FileOffset: 0, CompressedLen: 100, RecordCount: 1},
+		{MinTS: base + int64(10*time.Second), MaxTS: base + int64(20*time.Second), FileOffset: 100, CompressedLen: 100, RecordCount: 1},
+		{MinTS: base + int64(30*time.Second), MaxTS: base + int64(40*time.Second), FileOffset: 200, CompressedLen: 100, RecordCount: 1},
+	}
+	data := make([]byte, len(metas)*IndexRecordSize)
+	for i, meta := range metas {
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, meta)
+		copy(data[i*IndexRecordSize:], rec[:])
+	}
+	if err := os.WriteFile(filepath.Join(dir, date+".idx"), data, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := NewIndexReader(tmp)
+	q := BlockQuery{
+		SourceID: sourceID,
+		FromTS:   base + int64(10*time.Second),
+		ToTS:     base + int64(45*time.Second),
+	}
+	res, err := reader.SearchBlocks(q)
+	if err != nil {
+		t.Fatalf("SearchBlocks failed: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("expected 2 matching blocks, got %d: %+v", len(res), res)
+	}
+	if res[0].Meta.FileOffset != 100 || res[1].Meta.FileOffset != 200 {
+		t.Fatalf("unexpected ascending offsets: %d, %d", res[0].Meta.FileOffset, res[1].Meta.FileOffset)
+	}
+
+	q.Descending = true
+	res, err = reader.SearchBlocks(q)
+	if err != nil {
+		t.Fatalf("SearchBlocks descending failed: %v", err)
+	}
+	if len(res) != 2 || res[0].Meta.FileOffset != 200 || res[1].Meta.FileOffset != 100 {
+		t.Fatalf("unexpected descending results: %+v", res)
+	}
+}
+
+func TestIndexReader_IterBlocks_StopsEarly(t *testing.T) {
+	tmp := t.TempDir()
+	sourceID := int64(66)
+	dir := filepath.Join(tmp, "66")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	for day := 13; day <= 15; day++ {
+		date := fmt.Sprintf("2026-11-%02d", day)
+		ts := time.Date(2026, 11, day, 12, 0, 0, 0, time.UTC).UnixNano()
+		var rec [IndexRecordSize]byte
+		MarshalIndexRecord(&rec, BlockMeta{
+			MinTS: ts, MaxTS: ts, FileOffset: int64(day), CompressedLen: 100, RecordCount: 1,
+		})
+		if err := os.WriteFile(filepath.Join(dir, date+".idx"), rec[:], 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reader := NewIndexReader(tmp)
+	yielded := 0
+	var firstDate string
+	err := reader.IterBlocks(BlockQuery{
+		SourceID:   sourceID,
+		FromTS:     time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC).UnixNano(),
+		ToTS:       time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC).UnixNano(),
+		Descending: true,
+	}, func(cand CandidateBlock) (bool, error) {
+		yielded++
+		if firstDate == "" {
+			firstDate = cand.Date
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("IterBlocks failed: %v", err)
+	}
+	if yielded != 1 {
+		t.Fatalf("expected 1 yielded block, got %d", yielded)
+	}
+	if firstDate != "2026-11-15" {
+		t.Fatalf("expected newest date first, got %q", firstDate)
 	}
 }

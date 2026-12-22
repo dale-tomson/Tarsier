@@ -458,6 +458,12 @@ func bootstrapLogs(ctx context.Context, cfg *config.Config, store *db.Store, log
 		return nil, nil, fmt.Errorf("failed to create logs directory: %w", err)
 	}
 
+	if repaired, rErr := logs.RepairAll(logsDir); rErr != nil {
+		log.Printf("Warning: log index repair encountered errors (checked %d files): %v", repaired, rErr)
+	} else if repaired > 0 {
+		log.Printf("Log index startup check completed across %d chunk files", repaired)
+	}
+
 	idxMgr := logs.NewIndexManager(logsDir)
 
 	chunkCfg := logs.ChunkWriterConfig{
@@ -467,7 +473,10 @@ func bootstrapLogs(ctx context.Context, cfg *config.Config, store *db.Store, log
 		MaxOpenFiles:     64,
 		ZstdLevel:        zstd.SpeedDefault,
 		OnBlockFlushed: func(meta logs.BlockMeta) {
-			_ = idxMgr.AppendBlock(meta)
+			if err := idxMgr.AppendBlock(meta); err != nil {
+				log.Printf("ERROR: failed to append log index for source=%d date=%s offset=%d: %v",
+					meta.SourceID, meta.Date, meta.FileOffset, err)
+			}
 		},
 	}
 	chunkMgr, err := logs.NewChunkWriterManager(chunkCfg)

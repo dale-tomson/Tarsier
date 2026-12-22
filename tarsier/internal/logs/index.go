@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -30,15 +32,16 @@ var (
 
 // MarshalIndexRecord writes m into dst in little-endian binary format with 0 heap allocations.
 // Layout (36 bytes):
-//   [0:8]   MinTS (int64, little-endian)
-//   [8:16]  MaxTS (int64, little-endian)
-//   [16]    MinLevel (uint8)
-//   [17]    MaxLevel (uint8)
-//   [18]    StreamMask (uint8)
-//   [19]    Flags (uint8, reserved 0x00)
-//   [20:28] FileOffset (int64, little-endian)
-//   [28:32] CompressedLen (uint32, little-endian)
-//   [32:36] RecordCount (uint32, little-endian)
+//
+//	[0:8]   MinTS (int64, little-endian)
+//	[8:16]  MaxTS (int64, little-endian)
+//	[16]    MinLevel (uint8)
+//	[17]    MaxLevel (uint8)
+//	[18]    StreamMask (uint8)
+//	[19]    Flags (uint8, reserved 0x00)
+//	[20:28] FileOffset (int64, little-endian)
+//	[28:32] CompressedLen (uint32, little-endian)
+//	[32:36] RecordCount (uint32, little-endian)
 func MarshalIndexRecord(dst *[IndexRecordSize]byte, m BlockMeta) {
 	binary.LittleEndian.PutUint64(dst[0:8], uint64(m.MinTS))
 	binary.LittleEndian.PutUint64(dst[8:16], uint64(m.MaxTS))
@@ -75,10 +78,11 @@ type cachedIndexFile struct {
 
 // IndexManager manages append-only .idx companion files with bounded open handles.
 type IndexManager struct {
-	mu        sync.Mutex
-	baseDir   string
-	openFiles map[string]*cachedIndexFile
-	maxOpen   int
+	mu           sync.Mutex
+	baseDir      string
+	openFiles    map[string]*cachedIndexFile
+	maxOpen      int
+	appendErrors atomic.Uint64
 }
 
 // NewIndexManager creates a new IndexManager for baseDir.
@@ -103,6 +107,7 @@ func (m *IndexManager) AppendBlock(meta BlockMeta) error {
 
 	f, err := m.getOrCreateFileLocked(idxPath, dir)
 	if err != nil {
+		m.appendErrors.Add(1)
 		return fmt.Errorf("open idx file %s: %w", idxPath, err)
 	}
 
@@ -110,10 +115,16 @@ func (m *IndexManager) AppendBlock(meta BlockMeta) error {
 	MarshalIndexRecord(&buf, meta)
 
 	if _, err := f.Write(buf[:]); err != nil {
+		m.appendErrors.Add(1)
 		return fmt.Errorf("write idx file %s: %w", idxPath, err)
 	}
 
 	return nil
+}
+
+// AppendErrors returns the number of failed AppendBlock calls.
+func (m *IndexManager) AppendErrors() uint64 {
+	return m.appendErrors.Load()
 }
 
 func (m *IndexManager) getOrCreateFileLocked(idxPath, dir string) (*os.File, error) {
@@ -239,18 +250,32 @@ func NewIndexReader(baseDir string) *IndexReader {
 	return &IndexReader{baseDir: baseDir}
 }
 
-// SearchBlocks evaluates q against all relevant .idx files for q.SourceID in O(log N) time per file.
+// SearchBlocks returns all matching candidate blocks for q.
 func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
+	var results []CandidateBlock
+	err := r.IterBlocks(q, func(cand CandidateBlock) (bool, error) {
+		results = append(results, cand)
+		return true, nil
+	})
+	return results, err
+}
+
+// IterBlocks scans matching .idx records linearly, newest-first when q.Descending is set,
+// invoking fn for each candidate block. It stops early when fn returns false.
+func (r *IndexReader) IterBlocks(q BlockQuery, fn func(CandidateBlock) (bool, error)) error {
+	if fn == nil {
+		return nil
+	}
+
 	sourceDir := filepath.Join(r.baseDir, strconv.FormatInt(q.SourceID, 10))
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
 
-	// 1. Discover and sort .idx files
 	var idxFiles []string
 	for _, entry := range entries {
 		name := entry.Name()
@@ -260,20 +285,12 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 	}
 	sort.Strings(idxFiles)
 
-	if len(idxFiles) == 0 {
-		return nil, nil
-	}
-
-	// Reverse file order if descending
 	if q.Descending {
 		for i, j := 0, len(idxFiles)-1; i < j; i, j = i+1, j-1 {
 			idxFiles[i], idxFiles[j] = idxFiles[j], idxFiles[i]
 		}
 	}
 
-	var results []CandidateBlock
-
-	// 2. Scan relevant .idx files
 	for _, fname := range idxFiles {
 		dateStr := fname[:len(fname)-4]
 
@@ -292,32 +309,18 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 		}
 
 		filePath := filepath.Join(sourceDir, fname)
-		data, err := os.ReadFile(filePath)
-		if err != nil || len(data) < IndexRecordSize {
+		data, readErr := os.ReadFile(filePath)
+		if readErr != nil || len(data) < IndexRecordSize {
 			continue
 		}
 
 		numRecords := len(data) / IndexRecordSize
-		if numRecords == 0 {
-			continue
+		start, end, step := 0, numRecords, 1
+		if q.Descending {
+			start, end, step = numRecords-1, -1, -1
 		}
 
-		// Binary search for lower bound where MaxTS >= q.FromTS
-		var startIdx int
-		if q.FromTS > 0 {
-			startIdx = sort.Search(numRecords, func(i int) bool {
-				offset := i * IndexRecordSize
-				recMaxTS := int64(binary.LittleEndian.Uint64(data[offset+8 : offset+16]))
-				return recMaxTS >= q.FromTS
-			})
-		} else {
-			startIdx = 0
-		}
-
-		var fileCandidates []CandidateBlock
-
-		// Linear scan from startIdx forward
-		for i := startIdx; i < numRecords; i++ {
+		for i := start; i != end; i += step {
 			offset := i * IndexRecordSize
 			meta, decErr := UnmarshalIndexRecord(data[offset : offset+IndexRecordSize])
 			if decErr != nil {
@@ -326,46 +329,30 @@ func (r *IndexReader) SearchBlocks(q BlockQuery) ([]CandidateBlock, error) {
 			meta.SourceID = q.SourceID
 			meta.Date = dateStr
 
-			// If block start is well past query window, stop scanning this file
-			if q.ToTS > 0 && meta.MinTS > q.ToTS {
-				break
-			}
-
-			// Time window filter
 			if q.FromTS > 0 && meta.MaxTS < q.FromTS {
 				continue
 			}
 			if q.ToTS > 0 && meta.MinTS > q.ToTS {
 				continue
 			}
-
-			// Level pruning
 			if q.MinLevel > 0 && meta.MaxLevel < q.MinLevel {
 				continue
 			}
-
-			// Stream mask pruning
 			if q.StreamMask != 0 && (meta.StreamMask&q.StreamMask) == 0 {
 				continue
 			}
 
-			fileCandidates = append(fileCandidates, CandidateBlock{
-				Date: dateStr,
-				Meta: meta,
-			})
-		}
-
-		if q.Descending {
-			// Reverse within this file's candidates to maintain newest-first
-			for i, j := 0, len(fileCandidates)-1; i < j; i, j = i+1, j-1 {
-				fileCandidates[i], fileCandidates[j] = fileCandidates[j], fileCandidates[i]
+			cont, cbErr := fn(CandidateBlock{Date: dateStr, Meta: meta})
+			if cbErr != nil {
+				return cbErr
+			}
+			if !cont {
+				return nil
 			}
 		}
-
-		results = append(results, fileCandidates...)
 	}
 
-	return results, nil
+	return nil
 }
 
 // RepairIfNeeded fixes torn index tails and recovers unindexed .chunk blocks after an unclean shutdown.
@@ -435,12 +422,16 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 
 	// 3. Recover unindexed tail chunk blocks
 	if chunkSize > indexedChunkEnd {
-		chunkBytes, err := os.ReadFile(chunkPath)
+		fChunk, err := os.Open(chunkPath)
 		if err != nil {
-			return fmt.Errorf("read chunk file: %w", err)
+			return fmt.Errorf("open chunk file: %w", err)
 		}
+		defer fChunk.Close()
 
-		dec, err := zstd.NewReader(nil)
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderMaxWindow(1<<20),
+			zstd.WithDecoderMaxMemory(4<<20),
+		)
 		if err != nil {
 			return fmt.Errorf("create zstd reader: %w", err)
 		}
@@ -457,19 +448,28 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 		}
 		defer fIdx.Close()
 
+		readBuf := make([]byte, MaxCompressedBlockLen)
 		currOffset := indexedChunkEnd
 		var validChunkEnd = indexedChunkEnd
 
-		for currOffset < int64(len(chunkBytes)) {
-			frameData := chunkBytes[currOffset:]
+		for currOffset < chunkSize {
+			toRead := chunkSize - currOffset
+			if toRead > int64(len(readBuf)) {
+				toRead = int64(len(readBuf))
+			}
+			n, rErr := fChunk.ReadAt(readBuf[:toRead], currOffset)
+			if n == 0 || (rErr != nil && !errors.Is(rErr, io.EOF)) {
+				break
+			}
+			frameData := readBuf[:n]
 			frameLen, fErr := zstdFrameSize(frameData)
-			if fErr != nil || currOffset+int64(frameLen) > int64(len(chunkBytes)) {
+			if fErr != nil || frameLen > n {
 				break
 			}
 
 			compressedFrame := frameData[:frameLen]
 			rawBytes, decErr := dec.DecodeAll(compressedFrame, nil)
-			if decErr != nil {
+			if decErr != nil || len(rawBytes) > MaxUncompressedBlockLen {
 				break
 			}
 
@@ -542,6 +542,48 @@ func RepairIfNeeded(chunkPath, idxPath string) error {
 	}
 
 	return nil
+}
+
+// RepairAll runs RepairIfNeeded for every .chunk file under the source directories in baseDir.
+// It returns the number of .chunk files checked and any joined errors.
+func RepairAll(baseDir string) (int, error) {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	checked := 0
+	var errs []error
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		srcDir := filepath.Join(baseDir, entry.Name())
+		files, err := os.ReadDir(srcDir)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read source dir %s: %w", srcDir, err))
+			continue
+		}
+		for _, file := range files {
+			if file.IsDir() || filepath.Ext(file.Name()) != ".chunk" {
+				continue
+			}
+			dateStr := file.Name()[:len(file.Name())-len(".chunk")]
+			if dateStr == "" {
+				continue
+			}
+			chunkPath := filepath.Join(srcDir, file.Name())
+			idxPath := filepath.Join(srcDir, dateStr+".idx")
+			if err := RepairIfNeeded(chunkPath, idxPath); err != nil {
+				errs = append(errs, fmt.Errorf("repair %s: %w", chunkPath, err))
+			}
+			checked++
+		}
+	}
+	return checked, errors.Join(errs...)
 }
 
 // zstdFrameSize calculates the exact compressed byte length of the leading Zstd frame in data.

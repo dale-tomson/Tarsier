@@ -247,8 +247,11 @@ func (d *SourceDetector) parseISO8601(b []byte, readTimeNS int64) (parsedTime, b
 	offsetSec := 0
 	hasOffset := false
 	tzIdx := idx
-	if tzIdx < len(b) && b[tzIdx] == ' ' && tzIdx+1 < len(b) && (b[tzIdx+1] == '+' || b[tzIdx+1] == '-') {
-		tzIdx++
+	if tzIdx < len(b) && b[tzIdx] == ' ' && tzIdx+1 < len(b) {
+		switch b[tzIdx+1] {
+		case '+', '-', 'Z', 'z', 'U', 'u', 'G', 'g':
+			tzIdx++
+		}
 	}
 	if tzIdx < len(b) {
 		off, consumed, okOff := parseTimezoneOffset(b[tzIdx:])
@@ -888,8 +891,8 @@ func (d *SourceDetector) parseEpoch(b []byte) (parsedTime, bool) {
 		return parsedTime{}, false
 	}
 
-	// Guard: trailing alphanumeric characters mean this is likely an ID or token, not an epoch
-	if idx < len(b) && isAlpha(b[idx]) {
+	// Guard: non-delimiter trailing characters mean this is likely an ID or token, not an epoch
+	if idx < len(b) && !isEpochDelimiter(b[idx]) {
 		return parsedTime{}, false
 	}
 
@@ -985,3 +988,10 @@ func (d *SourceDetector) parseTimeOnly(b []byte, readTimeNS int64) (parsedTime, 
 	return parsedTime{ts: ts, consumed: consumed, fmt: fmtTimeOnly}, true
 }
 
+func isEpochDelimiter(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ',', ';', ']', ')', '}', '.':
+		return true
+	}
+	return false
+}

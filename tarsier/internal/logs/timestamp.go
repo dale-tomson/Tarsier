@@ -28,6 +28,14 @@ const (
 // MinPlausibleTS is 2000-01-01T00:00:00Z in UTC nanoseconds.
 const MinPlausibleTS int64 = 946684800000000000
 
+const (
+	// maxTimestampPastAge bounds how far behind read time a parsed timestamp may be.
+	maxTimestampPastAge int64 = int64(7 * 24 * time.Hour)
+
+	// maxTimestampFutureSkew bounds how far ahead of read time a parsed timestamp may be.
+	maxTimestampFutureSkew int64 = int64(1 * time.Hour)
+)
+
 // civilDate stores year, month, and day for anchoring time-only timestamps.
 type civilDate struct {
 	year  int
@@ -38,8 +46,10 @@ type civilDate struct {
 // SourceDetector maintains lock-free, per-source state for timestamp and format detection.
 // It is intended to be owned and invoked exclusively by a single source's ingest goroutine.
 type SourceDetector struct {
-	defaultTZ    *time.Location
-	maxScanBytes int
+	defaultTZ     *time.Location
+	maxScanBytes  int
+	maxPastAge    int64
+	maxFutureSkew int64
 
 	stickyFormat      formatID
 	stickyOffset      int
@@ -63,8 +73,10 @@ func NewSourceDetector(defaultTZ *time.Location, maxScanBytes int) *SourceDetect
 		maxScanBytes = 4096
 	}
 	return &SourceDetector{
-		defaultTZ:    defaultTZ,
-		maxScanBytes: maxScanBytes,
+		defaultTZ:     defaultTZ,
+		maxScanBytes:  maxScanBytes,
+		maxPastAge:    maxTimestampPastAge,
+		maxFutureSkew: maxTimestampFutureSkew,
 		levelCfg: LevelConfig{
 			MaxScanBytes:  maxScanBytes,
 			KeywordLevels: true,
@@ -182,8 +194,12 @@ func (d *SourceDetector) isPlausible(ts int64, readTimeNS int64) bool {
 	if ts < MinPlausibleTS {
 		return false
 	}
-	maxFuture := readTimeNS + int64(24*time.Hour)
-	return ts <= maxFuture
+	if readTimeNS > 0 {
+		if ts < readTimeNS-d.maxPastAge || ts > readTimeNS+d.maxFutureSkew {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *SourceDetector) updateLastDetected(ts int64) {
@@ -402,4 +418,3 @@ func (d *SourceDetector) parseFormatAt(fmt formatID, line []byte, offset int, re
 		return parsedTime{}, false
 	}
 }
-

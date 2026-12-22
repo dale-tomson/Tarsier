@@ -131,7 +131,7 @@ func TestDockerLogFollower_NonTTYMultiplexedFrames(t *testing.T) {
 		}
 
 		appLine = stripCR(appLine)
-		nowNS := time.Now().UTC().UnixNano()
+		nowNS := time.Date(2026, 11, 13, 11, 20, 3, 0, time.UTC).UnixNano()
 
 		tsRes := detector.DetectTimestamp(logs.DetectInput{
 			Line:       appLine,
