@@ -79,49 +79,10 @@ type PreviewTemplateRequest struct {
 	Template string `json:"template"`
 }
 
+const storageHealthCacheTTL = 10 * time.Second
+
 func (s *Server) inspectStorage(ctx context.Context) (*StorageHealth, *CleanupWarningStatus) {
-	s.mu.RLock()
-	cfg := s.cfg
-	s.mu.RUnlock()
-
-	storage := &StorageHealth{}
-
-	if cfg != nil {
-		logsDir := filepath.Join(cfg.Storage.Path, "logs")
-		_ = filepath.Walk(logsDir, func(_ string, info os.FileInfo, _ error) error {
-			if info != nil && !info.IsDir() {
-				storage.LogsDirBytes += info.Size()
-				if filepath.Ext(info.Name()) == ".chunk" {
-					storage.LogsChunkFiles++
-				}
-			}
-			return nil
-		})
-
-		if maxBytes, err := config.ParseBytes(cfg.Storage.LogsMaxSize); err == nil {
-			storage.LogsMaxBytes = maxBytes
-		}
-	}
-
-	if s.metricsDB != nil {
-		if stats, err := cleanup.InspectHandle(ctx, s.metricsDB); err == nil {
-			storage.MetricsDB = DBStorageStats{
-				TotalBytes:    stats.TotalBytes,
-				WALBytes:      stats.WALBytes,
-				FreelistBytes: stats.FreelistCount * stats.PageSize,
-			}
-		}
-	}
-
-	if s.configDB != nil {
-		if stats, err := cleanup.InspectHandle(ctx, s.configDB); err == nil {
-			storage.ConfigDB = DBStorageStats{
-				TotalBytes:    stats.TotalBytes,
-				WALBytes:      stats.WALBytes,
-				FreelistBytes: stats.FreelistCount * stats.PageSize,
-			}
-		}
-	}
+	storage := s.cachedStorageHealth(ctx)
 
 	warning := &CleanupWarningStatus{
 		Active: false,
@@ -135,6 +96,71 @@ func (s *Server) inspectStorage(ctx context.Context) (*StorageHealth, *CleanupWa
 	return storage, warning
 }
 
+func (s *Server) cachedStorageHealth(ctx context.Context) *StorageHealth {
+	s.storageCacheMu.Lock()
+	if s.storageCache != nil && time.Now().Before(s.storageCacheExpiresAt) {
+		cached := *s.storageCache
+		s.storageCacheMu.Unlock()
+		return &cached
+	}
+	s.storageCacheMu.Unlock()
+
+	storage := &StorageHealth{}
+	populated := ctx.Err() == nil
+	if populated {
+		if cfg := s.getCfg(); cfg != nil {
+			logsDir := filepath.Join(cfg.Storage.Path, "logs")
+			_ = filepath.WalkDir(logsDir, func(_ string, d os.DirEntry, walkErr error) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if walkErr != nil || d == nil || d.IsDir() {
+					return nil
+				}
+				if info, err := d.Info(); err == nil {
+					storage.LogsDirBytes += info.Size()
+					if filepath.Ext(d.Name()) == ".chunk" {
+						storage.LogsChunkFiles++
+					}
+				}
+				return nil
+			})
+			if maxBytes, err := config.ParseBytes(cfg.Storage.LogsMaxSize); err == nil {
+				storage.LogsMaxBytes = maxBytes
+			}
+		}
+
+		if s.metricsDB != nil {
+			if stats, err := cleanup.InspectHandle(ctx, s.metricsDB); err == nil {
+				storage.MetricsDB = DBStorageStats{
+					TotalBytes:    stats.TotalBytes,
+					WALBytes:      stats.WALBytes,
+					FreelistBytes: stats.FreelistCount * stats.PageSize,
+				}
+			}
+		}
+
+		if s.configDB != nil {
+			if stats, err := cleanup.InspectHandle(ctx, s.configDB); err == nil {
+				storage.ConfigDB = DBStorageStats{
+					TotalBytes:    stats.TotalBytes,
+					WALBytes:      stats.WALBytes,
+					FreelistBytes: stats.FreelistCount * stats.PageSize,
+				}
+			}
+		}
+		populated = ctx.Err() == nil
+	}
+
+	if populated {
+		s.storageCacheMu.Lock()
+		s.storageCache = storage
+		s.storageCacheExpiresAt = time.Now().Add(storageHealthCacheTTL)
+		s.storageCacheMu.Unlock()
+	}
+	return storage
+}
+
 func (s *Server) handleCleanupHistory(w http.ResponseWriter, r *http.Request) {
 	if s.configDB == nil {
 		auth.WriteJSON(w, http.StatusOK, []CleanupHistoryItem{})
@@ -143,11 +169,14 @@ func (s *Server) handleCleanupHistory(w http.ResponseWriter, r *http.Request) {
 
 	limit := 50
 	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if l, err := strconv.Atoi(lStr); err == nil && l > 0 {
-			limit = l
-			if limit > 200 {
-				limit = 200
-			}
+		l, err := strconv.Atoi(lStr)
+		if err != nil || l <= 0 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "limit must be a positive integer")
+			return
+		}
+		limit = l
+		if limit > 200 {
+			limit = 200
 		}
 	}
 

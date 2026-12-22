@@ -531,3 +531,84 @@ func TestHandleCleanupRun_LongRunSurvivesShortWriteTimeout(t *testing.T) {
 		t.Errorf("expected 200, got %d", resp.StatusCode)
 	}
 }
+
+func TestCleanupAPI_InvalidLimitParam(t *testing.T) {
+	srv, store, cookie, _, _, _ := setupCleanupTestServer(t)
+	defer store.Close()
+
+	for _, query := range []string{"?limit=abc", "?limit=-1", "?limit=0"} {
+		t.Run(query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/system/cleanup/history"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+}
+
+func TestInspectStorage_RespectsContextAndCaches(t *testing.T) {
+	srv, store, _, _, _, _ := setupCleanupTestServer(t)
+	defer store.Close()
+
+	logsDir := filepath.Join(srv.getCfg().Storage.Path, "logs", "1")
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		t.Fatalf("mkdir logs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000001.chunk"), []byte("chunk-one"), 0644); err != nil {
+		t.Fatalf("write chunk: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000001.idx"), []byte("idx"), 0644); err != nil {
+		t.Fatalf("write idx: %v", err)
+	}
+
+	first, _ := srv.inspectStorage(context.Background())
+	if first.LogsChunkFiles != 1 {
+		t.Fatalf("first call LogsChunkFiles = %d, want 1", first.LogsChunkFiles)
+	}
+
+	// Add another chunk; a call within TTL must return the cached snapshot.
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000002.chunk"), []byte("chunk-two"), 0644); err != nil {
+		t.Fatalf("write second chunk: %v", err)
+	}
+	second, _ := srv.inspectStorage(context.Background())
+	if second.LogsChunkFiles != 1 {
+		t.Fatalf("cached call LogsChunkFiles = %d, want 1", second.LogsChunkFiles)
+	}
+
+	// Expire the cache manually and verify a fresh walk sees both chunks.
+	srv.storageCacheMu.Lock()
+	srv.storageCacheExpiresAt = time.Now().Add(-time.Second)
+	srv.storageCacheMu.Unlock()
+	third, _ := srv.inspectStorage(context.Background())
+	if third.LogsChunkFiles != 2 {
+		t.Fatalf("after expiry LogsChunkFiles = %d, want 2", third.LogsChunkFiles)
+	}
+
+	// A fresh server with an already-canceled context must not populate the storage stats.
+	freshSrv, freshStore, _, _, _, _ := setupCleanupTestServer(t)
+	defer freshStore.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	storage, _ := freshSrv.inspectStorage(canceled)
+	if storage.LogsChunkFiles != 0 {
+		t.Errorf("canceled context LogsChunkFiles = %d, want 0", storage.LogsChunkFiles)
+	}
+	if freshSrv.storageCache != nil {
+		t.Errorf("canceled context populated storage cache")
+	}
+}

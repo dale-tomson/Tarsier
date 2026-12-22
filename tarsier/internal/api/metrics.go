@@ -453,9 +453,12 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 
 	days := 14
 	if daysParam := q.Get("days"); daysParam != "" {
-		if d, err := strconv.Atoi(daysParam); err == nil && d > 0 {
-			days = d
+		d, err := strconv.Atoi(daysParam)
+		if err != nil || d <= 0 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "days must be a positive integer")
+			return
 		}
+		days = d
 	}
 	if days > 90 {
 		days = 90
@@ -488,8 +491,9 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serverLocation() *time.Location {
-	if s.cfg != nil && s.cfg.Server.Timezone != "" {
-		if loc, err := time.LoadLocation(s.cfg.Server.Timezone); err == nil {
+	cfg := s.getCfg()
+	if cfg != nil && cfg.Server.Timezone != "" {
+		if loc, err := time.LoadLocation(cfg.Server.Timezone); err == nil {
 			return loc
 		}
 	}

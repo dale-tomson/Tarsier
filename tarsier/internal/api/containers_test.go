@@ -665,3 +665,32 @@ func TestContainersAPI_DetailMemPct(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleContainerDetail_InvalidDays(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, &mockClock{now: time.Date(2026, 11, 15, 14, 0, 0, 0, time.UTC)})
+	defer store.Close()
+
+	for _, query := range []string{"?days=abc", "?days=0", "?days=99"} {
+		t.Run(query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/containers/app"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+}

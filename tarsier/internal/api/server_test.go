@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -832,5 +833,45 @@ func TestNewServer_UsesConfiguredCacheTTLs(t *testing.T) {
 	}
 	if srv.overviewTTL != 5*time.Second {
 		t.Errorf("overviewTTL = %v, want 5s", srv.overviewTTL)
+	}
+}
+
+func TestServer_ConfigReloadRace(t *testing.T) {
+	srv, _, cookie, _, _, _ := setupCleanupTestServer(t)
+
+	paths := []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodGet, path: "/api/v1/system/config"},
+		{method: http.MethodGet, path: "/api/v1/containers"},
+		{method: http.MethodPost, path: "/api/v1/system/reload"},
+		{method: http.MethodGet, path: "/api/v1/metrics/daily?entity=host&days=7"},
+		{method: http.MethodGet, path: "/api/v1/alerts/templates"},
+	}
+
+	const iterations = 50
+	errCh := make(chan error, len(paths))
+	var wg sync.WaitGroup
+	for _, tc := range paths {
+		wg.Add(1)
+		go func(method, path string) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				req := httptest.NewRequest(method, path, nil)
+				req.AddCookie(cookie)
+				rec := httptest.NewRecorder()
+				srv.Router().ServeHTTP(rec, req)
+				if rec.Code >= 500 {
+					errCh <- fmt.Errorf("%s %s returned %d: %s", method, path, rec.Code, rec.Body.String())
+					return
+				}
+			}
+		}(tc.method, tc.path)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("concurrent reload request failed: %v", err)
 	}
 }
