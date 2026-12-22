@@ -4,7 +4,7 @@
   function formatBytes(bytes) {
     if (bytes == null || isNaN(bytes) || bytes <= 0) return '0 B';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const idx = Math.max(0, Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1));
     const val = bytes / Math.pow(1024, idx);
     return (idx === 0 ? val.toFixed(0) : val.toFixed(2)) + ' ' + units[idx];
   }
@@ -223,8 +223,35 @@
         this.reportViewMode = 'rendered';
       },
 
-      downloadTemplate(format) {
-        window.location.href = '/api/v1/system/cleanup/template?format=' + encodeURIComponent(format);
+      async downloadTemplate(format) {
+        const url = '/api/v1/system/cleanup/template?format=' + encodeURIComponent(format);
+        try {
+          const res = await fetch(url);
+          if (res.status === 401) {
+            store.authenticated = false;
+            store.user = '';
+            if (store.stopAllTimers) store.stopAllTimers();
+            store.toast.show('Session expired. Please log in again.', 'warning');
+            return;
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            const msg = (data && data.error && data.error.message) || ('HTTP ' + res.status);
+            store.toast.show(msg, 'error');
+            return;
+          }
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = format === 'html' ? 'tarsier-report-default.html' : 'tarsier-report-default.txt';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(objUrl);
+        } catch (err) {
+          store.toast.show((err && err.message) || 'Download failed', 'error');
+        }
       },
 
       openTemplateModal() {

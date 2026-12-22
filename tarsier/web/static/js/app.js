@@ -96,6 +96,13 @@ window.alertsView.startTimer();
 dailySummary: null,
 authenticated: false,
 user: '',
+_lastAuthExpiredToastAt: 0,
+stopAllTimers() {
+if (window.hostView && window.hostView.stopRefreshTimer) window.hostView.stopRefreshTimer();
+if (window.containersView && window.containersView.stopRefreshTimer) window.containersView.stopRefreshTimer();
+if (window.logsView && window.logsView.stopPolling) window.logsView.stopPolling();
+if (window.alertsView && window.alertsView.stopTimer) window.alertsView.stopTimer();
+},
 get truncatedUser() {
 const u = this.user || '';
 if (!u) return '';
@@ -131,8 +138,13 @@ const res = await fetch(path, opts);
 if (res.status === 401) {
 this.authenticated = false;
 this.user = '';
+this.stopAllTimers();
 if (path !== '/api/v1/auth/me') {
+const now = Date.now();
+if (now - this._lastAuthExpiredToastAt > 5000) {
+this._lastAuthExpiredToastAt = now;
 this.toast.show('Session expired. Please log in again.', 'warning');
+}
 }
 throw new Error('Unauthorized');
 }
@@ -143,6 +155,9 @@ throw new Error(errMsg);
 }
 return data;
 } catch (err) {
+if (err && err.name === 'AbortError') {
+throw err;
+}
 if (err.message !== 'Unauthorized') {
 this.toast.show(err.message, 'error');
 }
@@ -227,6 +242,7 @@ await this.apiFetch('/api/v1/auth/logout', { method: 'POST' });
 }
 this.authenticated = false;
 this.user = '';
+this.stopAllTimers();
 this.toast.show('Logged out', 'info');
 },
 async loadSettings() {
@@ -253,11 +269,11 @@ onOverviewMounted() {
 if (!this.authenticated) return;
 if (window.hostView) {
 if (window.hostView.refresh) window.hostView.refresh();
-if (window.hostView.startRefreshTimer) window.hostView.startRefreshTimer();
+if (window.hostView.startRefreshTimer) window.hostView.startRefreshTimer('overview');
 }
 if (window.containersView) {
 if (window.containersView.refresh) window.containersView.refresh();
-if (window.containersView.startRefreshTimer) window.containersView.startRefreshTimer();
+if (window.containersView.startRefreshTimer) window.containersView.startRefreshTimer('overview');
 }
 if (window.alertsView) {
 if (window.alertsView.fetchActive) window.alertsView.fetchActive();
@@ -267,23 +283,21 @@ this.loadHealth();
 },
 onOverviewUnmounted() {
 if (window.hostView && window.hostView.stopRefreshTimer) {
-window.hostView.stopRefreshTimer();
+window.hostView.stopRefreshTimer('overview');
 }
 if (window.containersView && window.containersView.stopRefreshTimer) {
-window.containersView.stopRefreshTimer();
+window.containersView.stopRefreshTimer('overview');
 }
 }
 });
 window.addEventListener('hashchange', () => {
+const prevRoute = store.route;
 const parsed = parseHash();
 store.route = parsed.route;
 store.routeParams = parsed.params;
 if (store.authenticated) {
 if (store.route === 'settings') {
 store.loadSettings();
-if (window.settingsView && window.settingsView.mounted) {
-window.settingsView.mounted();
-}
 } else if (store.route === 'containers' || store.route === 'overview') {
 if (window.containersView && window.containersView.refresh) {
 window.containersView.refresh();
@@ -298,12 +312,8 @@ const cName = parsed.params.container;
 if (cName) {
 store.selectedLogSource = 'container:' + cName;
 }
-if (window.logsView && window.logsView.mounted) {
-window.logsView.mounted();
-}
-} else if (store.route === 'alerts') {
-if (window.alertsView && window.alertsView.mounted) {
-window.alertsView.mounted();
+if (prevRoute === 'logs' && window.logsView && window.logsView.loadSources) {
+window.logsView.loadSources();
 }
 }
 }

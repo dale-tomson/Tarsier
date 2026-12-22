@@ -269,11 +269,15 @@
         }
       },
 
-      unmounted() {
+      stopTimer() {
         if (timer) {
           clearInterval(timer);
           timer = null;
         }
+      },
+
+      unmounted() {
+        this.stopTimer();
         if (windowClickHandler) {
           window.removeEventListener('click', windowClickHandler);
           windowClickHandler = null;
@@ -289,6 +293,7 @@
         if (timer) clearInterval(timer);
         const ms = { '5s': 5000, '10s': 10000, '30s': 30000 }[store.refreshInterval] || 10000;
         timer = setInterval(() => {
+          if (!store.authenticated) return;
           if (store.route === 'alerts' || store.route === 'overview') {
             this.fetchActive();
             if (store.route === 'alerts' && this.activeTab === 'rules') this.fetchRules();
@@ -1152,6 +1157,7 @@
           if (res.status === 401) {
             store.authenticated = false;
             store.user = '';
+            if (store.stopAllTimers) store.stopAllTimers();
             store.toast.show('Session expired. Please log in again.', 'warning');
             this.previewError = 'Session expired. Please sign in again.';
             return;
