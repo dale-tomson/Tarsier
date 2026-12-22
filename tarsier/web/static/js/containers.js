@@ -23,6 +23,16 @@ if (d > 0) return d + 'd ' + h + 'h';
 if (h > 0) return h + 'h ' + m + 'm';
 return m + 'm';
 }
+function bucketSecondsForRange(range) {
+switch (range) {
+case '24h':
+case '7d': return 60;
+case '30d': return 300;
+case '1h':
+case '6h':
+default: return 10;
+}
+}
 function alignChartData(seriesLists) {
 const timeSet = new Set();
 seriesLists.forEach(list => {
@@ -229,7 +239,8 @@ async renderDetailCharts(name) {
 if (!window.uPlot) return;
 destroyDetailCharts();
 const entity = 'container:' + name;
-const now = Math.floor(Date.now() / 1000);
+const bucketSec = bucketSecondsForRange(appStore.timeRange);
+const now = Math.floor(Math.floor(Date.now() / 1000) / bucketSec) * bucketSec;
 const from = now - parseTimeRangeToSeconds(appStore.timeRange);
 const fetchMetric = async (metric) => {
 try {

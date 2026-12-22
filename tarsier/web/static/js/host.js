@@ -24,6 +24,16 @@ case '1h':
 default: return 3600;
 }
 }
+function bucketSecondsForRange(range) {
+switch (range) {
+case '24h':
+case '7d': return 60;
+case '30d': return 300;
+case '1h':
+case '6h':
+default: return 10;
+}
+}
 function alignChartData(seriesLists) {
 const timeSet = new Set();
 seriesLists.forEach(list => {
@@ -158,8 +168,9 @@ const histData = await this.store.apiFetch('/api/v1/metrics/daily?entity=host&da
 if (histData && histData.history) {
 this.history = histData.history;
 }
+const bucketSec = bucketSecondsForRange(this.store.timeRange);
 const spanSec = parseTimeRangeToSeconds(this.store.timeRange);
-const nowSec = Math.floor(Date.now() / 1000);
+const nowSec = Math.floor(Math.floor(Date.now() / 1000) / bucketSec) * bucketSec;
 const fromSec = nowSec - spanSec;
 const fetchMetric = async (metric, entity = 'host') => {
 try {
