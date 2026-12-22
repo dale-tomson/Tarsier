@@ -93,21 +93,29 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 			 ) c ON s.kind = 'container' AND TRIM(s.name, '/') = c.norm_name AND c.rn = 1
 			 WHERE s.kind != 'container' OR c.norm_name IS NOT NULL
 			 ORDER BY s.kind ASC, s.name ASC`, cutoffTS)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var item SourceItem
-				var lastSeenSec int64
-				if scanErr := rows.Scan(&item.ID, &item.Kind, &item.Name, &lastSeenSec, &item.Status); scanErr == nil {
-					if lastSeenSec > 0 {
-						item.LastSeen = time.Unix(lastSeenSec, 0).UTC().Format(time.RFC3339)
-					}
-					if s.tailCache != nil {
-						item.BufferedLines = s.tailCache.BufferedLines(item.ID)
-					}
-					sources = append(sources, item)
-				}
+		if err != nil {
+			auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", fmt.Sprintf("failed to query sources: %v", err))
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item SourceItem
+			var lastSeenSec int64
+			if scanErr := rows.Scan(&item.ID, &item.Kind, &item.Name, &lastSeenSec, &item.Status); scanErr != nil {
+				auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", fmt.Sprintf("failed to scan source: %v", scanErr))
+				return
 			}
+			if lastSeenSec > 0 {
+				item.LastSeen = time.Unix(lastSeenSec, 0).UTC().Format(time.RFC3339)
+			}
+			if s.tailCache != nil {
+				item.BufferedLines = s.tailCache.BufferedLines(item.ID)
+			}
+			sources = append(sources, item)
+		}
+		if err := rows.Err(); err != nil {
+			auth.WriteJSONError(w, http.StatusInternalServerError, "query_error", fmt.Sprintf("sources iteration error: %v", err))
+			return
 		}
 	}
 
@@ -161,6 +169,9 @@ func (s *Server) handleLogsQuery(w http.ResponseWriter, r *http.Request) {
 			stream = model.StreamStdout
 		case "stderr", "2":
 			stream = model.StreamStderr
+		default:
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "invalid stream: expected stdout, stderr, 1, or 2")
+			return
 		}
 	}
 
@@ -178,15 +189,16 @@ func (s *Server) handleLogsQuery(w http.ResponseWriter, r *http.Request) {
 
 	limit := logs.DefaultTailLimit
 	if limitParam := q.Get("limit"); limitParam != "" {
-		if l, err := strconv.Atoi(limitParam); err == nil {
-			if l > logs.MaxTailLimit {
-				auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", fmt.Sprintf("limit exceeds maximum of %d", logs.MaxTailLimit))
-				return
-			}
-			if l > 0 {
-				limit = l
-			}
+		l, err := strconv.Atoi(limitParam)
+		if err != nil || l <= 0 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "limit must be a positive integer")
+			return
 		}
+		if l > logs.MaxTailLimit {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", fmt.Sprintf("limit exceeds maximum of %d", logs.MaxTailLimit))
+			return
+		}
+		limit = l
 	}
 
 	cursor := q.Get("cursor")
@@ -289,16 +301,22 @@ func (s *Server) handleLogsContext(w http.ResponseWriter, r *http.Request) {
 
 	before := 20
 	if beforeParam := q.Get("before"); beforeParam != "" {
-		if b, err := strconv.Atoi(beforeParam); err == nil {
-			before = b
+		b, err := strconv.Atoi(beforeParam)
+		if err != nil || b < 0 || b > 500 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "before must be an integer between 0 and 500")
+			return
 		}
+		before = b
 	}
 
 	after := 20
 	if afterParam := q.Get("after"); afterParam != "" {
-		if a, err := strconv.Atoi(afterParam); err == nil {
-			after = a
+		a, err := strconv.Atoi(afterParam)
+		if err != nil || a < 0 || a > 500 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "after must be an integer between 0 and 500")
+			return
 		}
+		after = a
 	}
 
 	if s.logEngine == nil {
@@ -412,6 +430,7 @@ func parseLogTimeParam(s string) (int64, error) {
 		"2006-01-02 15:04",
 		"2006-01-02",
 	}
+	// Timezone-less values (HTML5 datetime-local) are interpreted as UTC.
 	for _, layout := range layouts {
 		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
 			return t.UnixNano(), nil
@@ -422,19 +441,30 @@ func parseLogTimeParam(s string) (int64, error) {
 	cleanRel := strings.TrimPrefix(strings.TrimPrefix(s, "now-"), "-")
 	if strings.HasSuffix(cleanRel, "d") {
 		daysStr := strings.TrimSuffix(cleanRel, "d")
-		if days, err := strconv.Atoi(daysStr); err == nil && days > 0 {
-			return time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixNano(), nil
+		days, err := strconv.Atoi(daysStr)
+		if err != nil || days <= 0 || days > 3650 {
+			return 0, errors.New("day duration must be between 1d and 3650d")
 		}
+		return time.Now().AddDate(0, 0, -days).UnixNano(), nil
 	} else if dur, err := time.ParseDuration(cleanRel); err == nil && dur > 0 {
 		return time.Now().Add(-dur).UnixNano(), nil
 	}
 
-	// 4. Try integer timestamp (seconds or nanoseconds)
+	// 4. Try integer timestamp (seconds, milliseconds, microseconds, or nanoseconds)
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		if n < 100_000_000_000 {
-			return n * 1_000_000_000, nil
+		if n < 0 {
+			return 0, errors.New("timestamp must be non-negative")
 		}
-		return n, nil
+		switch {
+		case n < 100_000_000_000: // seconds
+			return n * 1_000_000_000, nil
+		case n < 100_000_000_000_000: // milliseconds
+			return n * 1_000_000, nil
+		case n < 100_000_000_000_000_000: // microseconds
+			return n * 1_000, nil
+		default: // nanoseconds
+			return n, nil
+		}
 	}
 
 	return 0, errors.New("cannot parse time format")
