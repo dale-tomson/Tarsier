@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -97,6 +98,31 @@ type DailyHistoryResponse struct {
 	History []DailyHistoryEntry `json:"history"`
 }
 
+const (
+	maxRawSpanSec int64 = 24 * 3600 // 24h (~8,640 10s points)
+	max1mSpanSec  int64 = 7 * 86400 // 7d (~10,080 1m points)
+	max5mSpanSec  int64 = 30 * 86400
+	maxMetricRows       = 10000
+)
+
+func validateMetricSpan(step string, spanSec int64) error {
+	var limit int64
+	switch step {
+	case "raw", "10s":
+		limit = maxRawSpanSec
+	case "1m":
+		limit = max1mSpanSec
+	case "5m", "auto":
+		limit = max5mSpanSec
+	default:
+		return nil
+	}
+	if spanSec > limit {
+		return fmt.Errorf("time span exceeds maximum of %d seconds for step %q", limit, step)
+	}
+	return nil
+}
+
 func parseTimeParam(val string, defaultVal int64) (int64, error) {
 	if val == "" {
 		return defaultVal, nil
@@ -150,13 +176,25 @@ func (s *Server) handleHostMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stepParam := strings.ToLower(strings.TrimSpace(q.Get("step")))
-	if stepParam == "" {
+	switch stepParam {
+	case "", "auto":
 		stepParam = "auto"
+	case "raw", "10s", "1m", "5m":
+	default:
+		auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", fmt.Sprintf("unsupported step %q: expected auto, raw, 10s, 1m, or 5m", stepParam))
+		return
+	}
+
+	if err := validateMetricSpan(stepParam, to-from); err != nil {
+		auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", err.Error())
+		return
 	}
 
 	cacheKey := r.Method + "?" + r.URL.RawQuery
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryHostMetrics(r.Context(), entity, metric, from, to, stepParam)
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryHostMetrics(computeCtx, entity, metric, from, to, stepParam)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -237,8 +275,8 @@ func (s *Server) queryHostMetrics(ctx context.Context, entity, metric string, fr
 	case "raw", "10s":
 		resp.Step = "10s"
 		rows, err := s.metricsDB.RO.QueryContext(ctx,
-			"SELECT ts, v FROM sample_raw WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC;",
-			seriesID, from, to)
+			"SELECT ts, v FROM sample_raw WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?;",
+			seriesID, from, to, maxMetricRows)
 		if err != nil {
 			return nil, fmt.Errorf("query sample_raw: %w", err)
 		}
@@ -256,8 +294,8 @@ func (s *Server) queryHostMetrics(ctx context.Context, entity, metric string, fr
 	case "1m":
 		resp.Step = "1m"
 		rows, err := s.metricsDB.RO.QueryContext(ctx,
-			"SELECT ts, avg, min, max FROM sample_1m WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC;",
-			seriesID, from, to)
+			"SELECT ts, avg, min, max FROM sample_1m WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?;",
+			seriesID, from, to, maxMetricRows)
 		if err != nil {
 			return nil, fmt.Errorf("query sample_1m: %w", err)
 		}
@@ -278,8 +316,8 @@ func (s *Server) queryHostMetrics(ctx context.Context, entity, metric string, fr
 	case "5m":
 		resp.Step = "5m"
 		rows, err := s.metricsDB.RO.QueryContext(ctx,
-			"SELECT ts, avg, min, max FROM sample_5m WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC;",
-			seriesID, from, to)
+			"SELECT ts, avg, min, max FROM sample_5m WHERE series_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?;",
+			seriesID, from, to, maxMetricRows)
 		if err != nil {
 			return nil, fmt.Errorf("query sample_5m: %w", err)
 		}
@@ -306,7 +344,9 @@ func (s *Server) queryHostMetrics(ctx context.Context, entity, metric string, fr
 func (s *Server) handleDailySummary(w http.ResponseWriter, r *http.Request) {
 	cacheKey := r.Method + "?" + r.URL.RawQuery
 	data, err := s.queryCache.GetOrComputeWithTTL(cacheKey, s.overviewTTL, func() ([]byte, error) {
-		resp, queryErr := s.computeDailySummary(r.Context())
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.computeDailySummary(computeCtx)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -396,6 +436,9 @@ func (s *Server) computeDailySummary(ctx context.Context) (*TodaySummaryResponse
 	for _, cs := range containerMap {
 		resp.Containers = append(resp.Containers, *cs)
 	}
+	sort.Slice(resp.Containers, func(i, j int) bool {
+		return resp.Containers[i].Name < resp.Containers[j].Name
+	})
 
 	return resp, nil
 }
@@ -410,9 +453,12 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 
 	days := 14
 	if daysParam := q.Get("days"); daysParam != "" {
-		if d, err := strconv.Atoi(daysParam); err == nil && d > 0 {
-			days = d
+		d, err := strconv.Atoi(daysParam)
+		if err != nil || d <= 0 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "days must be a positive integer")
+			return
 		}
+		days = d
 	}
 	if days > 90 {
 		days = 90
@@ -425,7 +471,9 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := r.Method + "?" + r.URL.RawQuery
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryDailyHistory(r.Context(), entity, days, includeToday)
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryDailyHistory(computeCtx, entity, days, includeToday)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -443,8 +491,9 @@ func (s *Server) handleDailyHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serverLocation() *time.Location {
-	if s.cfg != nil && s.cfg.Server.Timezone != "" {
-		if loc, err := time.LoadLocation(s.cfg.Server.Timezone); err == nil {
+	cfg := s.getCfg()
+	if cfg != nil && cfg.Server.Timezone != "" {
+		if loc, err := time.LoadLocation(cfg.Server.Timezone); err == nil {
 			return loc
 		}
 	}

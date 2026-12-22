@@ -610,3 +610,87 @@ func TestContainersAPI_DetailExpiredExitedDoesNotShadowActive(t *testing.T) {
 		})
 	}
 }
+
+func TestContainersAPI_DetailMemPct(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 15, 14, 0, 0, 0, time.UTC)
+	clock := &mockClock{now: now}
+	srv, store, cookie := setupMetricsTestServer(t, clock)
+	defer store.Close()
+
+	if err := store.Config.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(txCtx, `
+			INSERT INTO container (id, name, image, first_seen, last_seen, last_status, restart_count)
+			VALUES
+				('id-explicit', 'explicit-pct', 'alpine:3.18', 1700000000, 1700001000, 'running', 0),
+				('id-fallback', 'fallback-pct', 'alpine:3.18', 1700000000, 1700001000, 'running', 0);
+		`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed containers: %v", err)
+	}
+
+	srv.hotCache.Record(
+		model.MetricSample{Entity: "container:explicit-pct", Metric: "mem_used", TS: now.Unix(), Value: 100},
+		model.MetricSample{Entity: "container:explicit-pct", Metric: "mem_limit", TS: now.Unix(), Value: 200},
+		model.MetricSample{Entity: "container:explicit-pct", Metric: "mem_pct", TS: now.Unix(), Value: 42.5},
+		model.MetricSample{Entity: "container:fallback-pct", Metric: "mem_used", TS: now.Unix(), Value: 50},
+		model.MetricSample{Entity: "container:fallback-pct", Metric: "mem_limit", TS: now.Unix(), Value: 200},
+	)
+
+	cases := []struct {
+		name string
+		want float64
+	}{
+		{name: "explicit-pct", want: 42.5},
+		{name: "fallback-pct", want: 25.0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/containers/"+tc.name, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var resp ContainerDetailResponse
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if resp.Container.Metrics.MemPct != tc.want {
+				t.Errorf("mem_pct = %v, want %v", resp.Container.Metrics.MemPct, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleContainerDetail_InvalidDays(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, &mockClock{now: time.Date(2026, 11, 15, 14, 0, 0, 0, time.UTC)})
+	defer store.Close()
+
+	for _, query := range []string{"?days=abc", "?days=0", "?days=99"} {
+		t.Run(query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/containers/app"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+}

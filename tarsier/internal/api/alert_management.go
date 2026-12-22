@@ -31,11 +31,11 @@ type StarterTemplate struct {
 
 func (s *Server) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
 	defaultChannels := []string{}
-	if s.cfg != nil {
-		if s.cfg.Notifiers.Discord.Enabled && strings.TrimSpace(s.cfg.Notifiers.Discord.WebhookURL) != "" {
+	if cfg := s.getCfg(); cfg != nil {
+		if cfg.Notifiers.Discord.Enabled && strings.TrimSpace(cfg.Notifiers.Discord.WebhookURL) != "" {
 			defaultChannels = append(defaultChannels, "discord")
 		}
-		if s.cfg.Notifiers.Email.Enabled && strings.TrimSpace(s.cfg.Notifiers.Email.SMTPHost) != "" && len(s.cfg.Notifiers.Email.To) > 0 {
+		if cfg.Notifiers.Email.Enabled && strings.TrimSpace(cfg.Notifiers.Email.SMTPHost) != "" && len(cfg.Notifiers.Email.To) > 0 {
 			defaultChannels = append(defaultChannels, "email")
 		}
 	}

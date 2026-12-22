@@ -92,40 +92,43 @@ type MemoryHealth struct {
 
 // Server encapsulates the Chi HTTP router, static asset server, and background listeners.
 type Server struct {
-	cfg                 *config.Config
-	configDB            *db.Handle
-	metricsDB           *db.Handle
-	hotCache            *metrics.HotCache
-	rollup              *metrics.RollupEngine
-	logEngine           *logs.LogQueryEngine
-	tailCache           *logs.TailCache
-	clock               model.Clock
-	queryCache          *QueryCache
-	overviewTTL         time.Duration
-	auth                *auth.Authenticator
-	sessions            *auth.SessionStore
-	limiter             *auth.RateLimiter
-	dockerConnectedFunc func() bool
-	ruleStore           *alert.RuleStore
-	ruleCache           *alert.RuleCache
-	stateMachine        *alert.StateMachine
-	dispatcher          *alert.Dispatcher
-	heartbeat           *alert.HeartbeatWorker
-	cleanupManager      *cleanup.CleanupManager
-	reportBuilder       *cleanup.ReportBuilder
-	deliverer           *cleanup.ReportDeliverer
-	maintainer          *cleanup.DatabaseMaintainer
-	logDroppedFunc      func() uint64
-	configPath          string
-	onReload            func(*config.Config)
-	authHandlers        *auth.Handlers
-	assets              *AssetsHandler
-	router              *chi.Mux
-	mu                  sync.RWMutex
-	httpServer          *http.Server
-	listener            net.Listener
-	version             string
-	startTime           time.Time
+	cfg                   *config.Config
+	configDB              *db.Handle
+	metricsDB             *db.Handle
+	hotCache              *metrics.HotCache
+	rollup                *metrics.RollupEngine
+	logEngine             *logs.LogQueryEngine
+	tailCache             *logs.TailCache
+	clock                 model.Clock
+	queryCache            *QueryCache
+	overviewTTL           time.Duration
+	auth                  *auth.Authenticator
+	sessions              *auth.SessionStore
+	limiter               *auth.RateLimiter
+	dockerConnectedFunc   func() bool
+	ruleStore             *alert.RuleStore
+	ruleCache             *alert.RuleCache
+	stateMachine          *alert.StateMachine
+	dispatcher            *alert.Dispatcher
+	heartbeat             *alert.HeartbeatWorker
+	cleanupManager        *cleanup.CleanupManager
+	reportBuilder         *cleanup.ReportBuilder
+	deliverer             *cleanup.ReportDeliverer
+	maintainer            *cleanup.DatabaseMaintainer
+	logDroppedFunc        func() uint64
+	configPath            string
+	onReload              func(*config.Config)
+	authHandlers          *auth.Handlers
+	assets                *AssetsHandler
+	router                *chi.Mux
+	mu                    sync.RWMutex
+	storageCacheMu        sync.Mutex
+	storageCache          *StorageHealth
+	storageCacheExpiresAt time.Time
+	httpServer            *http.Server
+	listener              net.Listener
+	version               string
+	startTime             time.Time
 }
 
 // NewServer builds and configures the HTTP router, middleware stack, and asset handlers.
@@ -195,6 +198,13 @@ func NewServer(sc ServerConfig) (*Server, error) {
 
 	s.setupRoutes()
 	return s, nil
+}
+
+func (s *Server) getCfg() *config.Config {
+	s.mu.RLock()
+	cfg := s.cfg
+	s.mu.RUnlock()
+	return cfg
 }
 
 func (s *Server) setupRoutes() {
@@ -373,7 +383,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
-	sanitized := s.cfg.Sanitized()
+	sanitized := s.getCfg().Sanitized()
 	auth.WriteJSON(w, http.StatusOK, sanitized)
 }
 
@@ -432,7 +442,7 @@ func (s *Server) Router() *chi.Mux {
 
 // Start begins listening on the configured address.
 func (s *Server) Start() error {
-	addr := s.cfg.Server.Listen
+	addr := s.getCfg().Server.Listen
 	if addr == "" {
 		addr = ":8080"
 	}

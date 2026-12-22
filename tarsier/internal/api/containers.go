@@ -108,8 +108,9 @@ func computeContainerHealth(state string, restartCount int) string {
 
 func (s *Server) containersExitedHorizonSec() int64 {
 	const defaultSec int64 = 6 * 3600
-	if s.cfg != nil && s.cfg.Retention.ContainersExited != "" {
-		if d, err := config.ParseDuration(s.cfg.Retention.ContainersExited); err == nil && d > 0 {
+	cfg := s.getCfg()
+	if cfg != nil && cfg.Retention.ContainersExited != "" {
+		if d, err := config.ParseDuration(cfg.Retention.ContainersExited); err == nil && d > 0 {
 			return int64(d.Seconds())
 		}
 	}
@@ -120,13 +121,16 @@ func (s *Server) isDockerConnected() bool {
 	if s.dockerConnectedFunc != nil {
 		return s.dockerConnectedFunc()
 	}
-	return s.cfg.Docker.Enabled == nil || *s.cfg.Docker.Enabled
+	cfg := s.getCfg()
+	return cfg == nil || cfg.Docker.Enabled == nil || *cfg.Docker.Enabled
 }
 
 func (s *Server) handleContainersList(w http.ResponseWriter, r *http.Request) {
 	cacheKey := "GET:/api/v1/containers"
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryContainersList(r.Context())
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryContainersList(computeCtx)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -299,14 +303,19 @@ func (s *Server) handleContainerDetail(w http.ResponseWriter, r *http.Request) {
 
 	days := 7
 	if dStr := r.URL.Query().Get("days"); dStr != "" {
-		if d, err := strconv.Atoi(dStr); err == nil && d >= 1 && d <= 30 {
-			days = d
+		d, err := strconv.Atoi(dStr)
+		if err != nil || d < 1 || d > 30 {
+			auth.WriteJSONError(w, http.StatusBadRequest, "invalid_param", "days must be an integer between 1 and 30")
+			return
 		}
+		days = d
 	}
 
 	cacheKey := fmt.Sprintf("GET:/api/v1/containers/%s?days=%d", name, days)
 	data, err := s.queryCache.GetOrCompute(cacheKey, func() ([]byte, error) {
-		resp, queryErr := s.queryContainerDetail(r.Context(), name, days)
+		computeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		resp, queryErr := s.queryContainerDetail(computeCtx, name, days)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -405,6 +414,11 @@ func (s *Server) queryContainerDetail(ctx context.Context, name string, days int
 			}
 			if p, ok := latest["mem_limit"]; ok {
 				item.Metrics.MemLimit = int64(p.Value)
+			}
+			if p, ok := latest["mem_pct"]; ok {
+				item.Metrics.MemPct = p.Value
+			} else if item.Metrics.MemLimit > 0 {
+				item.Metrics.MemPct = (float64(item.Metrics.MemUsed) / float64(item.Metrics.MemLimit)) * 100.0
 			}
 			if p, ok := latest["net_rx_bps"]; ok {
 				item.Metrics.NetRxBps = p.Value

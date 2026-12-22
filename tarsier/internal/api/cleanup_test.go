@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -397,5 +398,217 @@ func TestCleanupAPI_StorageHealthAndWarning(t *testing.T) {
 
 	if warnHealth.CleanupWarning == nil || !warnHealth.CleanupWarning.Active {
 		t.Errorf("expected cleanup warning active, got %+v", warnHealth.CleanupWarning)
+	}
+}
+
+func TestHandleCleanupRun_DryRunParsing(t *testing.T) {
+	srv, store, cookie, _, _, _ := setupCleanupTestServer(t)
+
+	valid := []struct {
+		name   string
+		query  string
+		dryRun bool
+	}{
+		{name: "true literal", query: "?dry_run=true", dryRun: true},
+		{name: "numeric one", query: "?dry_run=1", dryRun: true},
+		{name: "capitalized True", query: "?dry_run=True", dryRun: true},
+		{name: "false literal", query: "?dry_run=false", dryRun: false},
+		{name: "numeric zero", query: "?dry_run=0", dryRun: false},
+		{name: "omitted", query: "", dryRun: false},
+		{name: "empty value", query: "?dry_run=", dryRun: false},
+	}
+
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/system/cleanup/run"+tc.query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var res cleanup.CleanupRunResult
+			if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if res.DryRun != tc.dryRun {
+				t.Errorf("dry_run response = %v, want %v", res.DryRun, tc.dryRun)
+			}
+		})
+	}
+
+	invalid := []string{"?dry_run=ture", "?dry_run=yes", "?dry_run=invalid"}
+	var runsBefore int
+	if err := store.Config.RO.QueryRow("SELECT COUNT(*) FROM cleanup_run").Scan(&runsBefore); err != nil {
+		t.Fatalf("count cleanup_run: %v", err)
+	}
+	for _, query := range invalid {
+		t.Run("invalid "+query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/system/cleanup/run"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+	var runsAfter int
+	if err := store.Config.RO.QueryRow("SELECT COUNT(*) FROM cleanup_run").Scan(&runsAfter); err != nil {
+		t.Fatalf("count cleanup_run: %v", err)
+	}
+	if runsAfter != runsBefore {
+		t.Errorf("invalid dry_run invoked cleanupManager: runs %d -> %d", runsBefore, runsAfter)
+	}
+}
+
+type writeDeadlineRecorder struct {
+	http.ResponseWriter
+	called   bool
+	deadline time.Time
+}
+
+func (d *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.called = true
+	d.deadline = t
+	return nil
+}
+
+func TestHandleCleanupRun_ExtendsWriteDeadline(t *testing.T) {
+	srv, _, _, _, _, _ := setupCleanupTestServer(t)
+
+	rec := httptest.NewRecorder()
+	dr := &writeDeadlineRecorder{ResponseWriter: rec}
+	before := time.Now()
+	srv.handleCleanupRun(dr, httptest.NewRequest(http.MethodPost, "/api/v1/system/cleanup/run?dry_run=true", nil))
+
+	if !dr.called {
+		t.Fatalf("handleCleanupRun did not call SetWriteDeadline")
+	}
+	if dr.deadline.Before(before.Add(4*time.Minute)) || dr.deadline.After(time.Now().Add(6*time.Minute)) {
+		t.Errorf("deadline %v not extended to ~5 minutes from %v", dr.deadline, before)
+	}
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+func TestHandleCleanupRun_LongRunSurvivesShortWriteTimeout(t *testing.T) {
+	// Reproduces the short WriteTimeout environment and proves ResponseController overrides it.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	srv := &http.Server{Handler: handler, WriteTimeout: 50 * time.Millisecond}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestCleanupAPI_InvalidLimitParam(t *testing.T) {
+	srv, store, cookie, _, _, _ := setupCleanupTestServer(t)
+	defer store.Close()
+
+	for _, query := range []string{"?limit=abc", "?limit=-1", "?limit=0"} {
+		t.Run(query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/system/cleanup/history"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+}
+
+func TestInspectStorage_RespectsContextAndCaches(t *testing.T) {
+	srv, store, _, _, _, _ := setupCleanupTestServer(t)
+	defer store.Close()
+
+	logsDir := filepath.Join(srv.getCfg().Storage.Path, "logs", "1")
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		t.Fatalf("mkdir logs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000001.chunk"), []byte("chunk-one"), 0644); err != nil {
+		t.Fatalf("write chunk: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000001.idx"), []byte("idx"), 0644); err != nil {
+		t.Fatalf("write idx: %v", err)
+	}
+
+	first, _ := srv.inspectStorage(context.Background())
+	if first.LogsChunkFiles != 1 {
+		t.Fatalf("first call LogsChunkFiles = %d, want 1", first.LogsChunkFiles)
+	}
+
+	// Add another chunk; a call within TTL must return the cached snapshot.
+	if err := os.WriteFile(filepath.Join(logsDir, "0000000000000002.chunk"), []byte("chunk-two"), 0644); err != nil {
+		t.Fatalf("write second chunk: %v", err)
+	}
+	second, _ := srv.inspectStorage(context.Background())
+	if second.LogsChunkFiles != 1 {
+		t.Fatalf("cached call LogsChunkFiles = %d, want 1", second.LogsChunkFiles)
+	}
+
+	// Expire the cache manually and verify a fresh walk sees both chunks.
+	srv.storageCacheMu.Lock()
+	srv.storageCacheExpiresAt = time.Now().Add(-time.Second)
+	srv.storageCacheMu.Unlock()
+	third, _ := srv.inspectStorage(context.Background())
+	if third.LogsChunkFiles != 2 {
+		t.Fatalf("after expiry LogsChunkFiles = %d, want 2", third.LogsChunkFiles)
+	}
+
+	// A fresh server with an already-canceled context must not populate the storage stats.
+	freshSrv, freshStore, _, _, _, _ := setupCleanupTestServer(t)
+	defer freshStore.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	storage, _ := freshSrv.inspectStorage(canceled)
+	if storage.LogsChunkFiles != 0 {
+		t.Errorf("canceled context LogsChunkFiles = %d, want 0", storage.LogsChunkFiles)
+	}
+	if freshSrv.storageCache != nil {
+		t.Errorf("canceled context populated storage cache")
 	}
 }

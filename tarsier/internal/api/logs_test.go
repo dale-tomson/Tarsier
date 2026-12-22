@@ -708,22 +708,22 @@ func TestHandleLogsQuery_LimitAndCursor(t *testing.T) {
 			wantEntries: logs.MaxTailLimit,
 		},
 		{
-			name:        "limit zero defaults to 200",
+			name:        "limit zero returns 400",
 			queryParams: "limit=0",
-			wantStatus:  http.StatusOK,
-			wantEntries: logs.DefaultTailLimit,
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_param",
 		},
 		{
-			name:        "negative limit defaults to 200",
+			name:        "negative limit returns 400",
 			queryParams: "limit=-5",
-			wantStatus:  http.StatusOK,
-			wantEntries: logs.DefaultTailLimit,
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_param",
 		},
 		{
-			name:        "non-numeric limit defaults to 200",
+			name:        "non-numeric limit returns 400",
 			queryParams: "limit=abc",
-			wantStatus:  http.StatusOK,
-			wantEntries: logs.DefaultTailLimit,
+			wantStatus:  http.StatusBadRequest,
+			wantErrCode: "invalid_param",
 		},
 		{
 			name:        "bad base64 cursor returns 400",
@@ -920,5 +920,131 @@ func TestLogsAPI_SourcesListFiltersDestroyedAndExpiredContainers(t *testing.T) {
 	}
 	if len(logsRes.Entries) != 1 || logsRes.Entries[0].Line != "final shutdown log" {
 		t.Errorf("expected historical log line for destroyed source, got %+v", logsRes.Entries)
+	}
+}
+
+func TestParseLogTimeParam_EdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    int64
+		wantErr bool
+	}{
+		{name: "epoch seconds", input: "1700000000", want: 1700000000 * 1e9},
+		{name: "epoch milliseconds", input: "1700000000000", want: 1700000000000 * 1e6},
+		{name: "epoch microseconds", input: "1700000000000000", want: 1700000000000000 * 1e3},
+		{name: "epoch nanoseconds", input: "1700000000000000000", want: 1700000000000000000},
+		{name: "negative timestamp", input: "-1", wantErr: true},
+		{name: "oversized day duration", input: "99999999d", wantErr: true},
+		{name: "zero day duration", input: "0d", wantErr: true},
+		{name: "timezone-less datetime is UTC", input: "2026-11-16T12:00", want: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC).UnixNano()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseLogTimeParam(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("expected error for %q, got %d", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseLogTimeParam(%q) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
+	}
+
+	const relativeTolerance = 5 * time.Second
+	got, err := parseLogTimeParam("7d")
+	if err != nil {
+		t.Fatalf("parseLogTimeParam(7d) error: %v", err)
+	}
+	want := time.Now().AddDate(0, 0, -7).UnixNano()
+	diff := time.Duration(got - want)
+	if diff < -relativeTolerance || diff > relativeTolerance {
+		t.Errorf("parseLogTimeParam(7d) = %d, want ~%d", got, want)
+	}
+}
+
+func TestHandleSourcesList_DBError(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, nil)
+	defer store.Close()
+
+	if err := store.Config.ExecWrite(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "DROP TABLE source;")
+		return err
+	}); err != nil {
+		t.Fatalf("drop source table: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sources", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if errResp.Error.Code != "query_error" {
+		t.Errorf("error code = %q, want query_error", errResp.Error.Code)
+	}
+}
+
+func TestLogsAPI_InvalidParams(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, nil)
+	defer store.Close()
+
+	if err := store.Config.ExecWrite(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO source (id, kind, name, host_id, first_seen, last_seen)
+			VALUES (1, 'container', 'api', 1, 1700000000, 1700001000);
+		`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+
+	paths := []string{
+		"/api/v1/logs?source=1&stream=bogus",
+		"/api/v1/logs?source=1&limit=abc",
+		"/api/v1/logs?source=1&limit=0",
+		"/api/v1/logs/context?source=1&id=x&before=abc",
+		"/api/v1/logs/context?source=1&id=x&before=-1",
+		"/api/v1/logs/context?source=1&id=x&after=501",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
 	}
 }

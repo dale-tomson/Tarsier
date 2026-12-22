@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -414,5 +415,141 @@ func TestQueryCache_TTLExpiryAndCap(t *testing.T) {
 	cache.Invalidate()
 	if cache.Len() != 0 {
 		t.Fatalf("expected 0 entries after Invalidate, got %d", cache.Len())
+	}
+}
+
+func TestHandleHostMetrics_InvalidStep(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, &mockClock{now: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)})
+	defer store.Close()
+
+	for _, step := range []string{"foo", "1h", "1d"} {
+		t.Run(step, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/host/metrics?metric=cpu_pct&step="+step, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
+	}
+}
+
+func TestHandleHostMetrics_SpanBounds(t *testing.T) {
+	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
+	nowUnix := now.Unix()
+	srv, store, cookie := setupMetricsTestServer(t, &mockClock{now: now})
+	defer store.Close()
+
+	cases := []struct {
+		name string
+		url  string
+		want int
+	}{
+		{name: "raw from epoch", url: "/api/v1/host/metrics?metric=cpu_pct&step=raw&from=0&to=1000000", want: http.StatusBadRequest},
+		{name: "10s 25h", url: fmt.Sprintf("/api/v1/host/metrics?metric=cpu_pct&step=10s&from=%d&to=%d", nowUnix-25*3600, nowUnix), want: http.StatusBadRequest},
+		{name: "1m 8d", url: fmt.Sprintf("/api/v1/host/metrics?metric=cpu_pct&step=1m&from=%d&to=%d", nowUnix-8*86400, nowUnix), want: http.StatusBadRequest},
+		{name: "5m 31d", url: fmt.Sprintf("/api/v1/host/metrics?metric=cpu_pct&step=5m&from=%d&to=%d", nowUnix-31*86400, nowUnix), want: http.StatusBadRequest},
+		{name: "raw 1h", url: fmt.Sprintf("/api/v1/host/metrics?metric=cpu_pct&step=raw&from=%d&to=%d", nowUnix-3600, nowUnix), want: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("expected %d, got %d (body: %s)", tc.want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleDailySummary_DeterministicOrder(t *testing.T) {
+	ctx := context.Background()
+	today := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	clock := &mockClock{now: today}
+	srv, store, cookie := setupMetricsTestServer(t, clock)
+	defer store.Close()
+
+	reg := metrics.NewSeriesRegistry(store.Metrics, 100)
+	todayMidnight := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC).Unix()
+	for _, name := range []string{"zeta", "alpha", "mid"} {
+		sID, err := reg.GetOrCreate(ctx, "container:"+name, "cpu_pct")
+		if err != nil {
+			t.Fatalf("create series: %v", err)
+		}
+		if err := store.Metrics.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(txCtx, "INSERT INTO sample_1m (series_id, ts, avg, min, max) VALUES (?, ?, 10.0, 1.0, 20.0);", sID, todayMidnight+3600)
+			return err
+		}); err != nil {
+			t.Fatalf("insert sample_1m: %v", err)
+		}
+	}
+
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/metrics/daily/summary", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (body: %s)", rec.Code, rec.Body.String())
+		}
+		var resp TodaySummaryResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(resp.Containers) != 3 {
+			t.Fatalf("expected 3 containers, got %d", len(resp.Containers))
+		}
+		want := []string{"alpha", "mid", "zeta"}
+		for j, name := range want {
+			if resp.Containers[j].Name != name {
+				t.Fatalf("call %d: container[%d] = %q, want %q", i, j, resp.Containers[j].Name, name)
+			}
+		}
+	}
+}
+
+func TestHandleDailyHistory_InvalidDays(t *testing.T) {
+	srv, store, cookie := setupMetricsTestServer(t, &mockClock{now: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)})
+	defer store.Close()
+
+	for _, query := range []string{"?days=abc", "?days=0", "?days=-5"} {
+		t.Run(query, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/metrics/daily"+query, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if errResp.Error.Code != "invalid_param" {
+				t.Errorf("error code = %q, want invalid_param", errResp.Error.Code)
+			}
+		})
 	}
 }

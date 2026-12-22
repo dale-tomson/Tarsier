@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -16,7 +17,7 @@ type singleflightGroup struct {
 	m  map[string]*sfCall
 }
 
-func (g *singleflightGroup) Do(key string, fn func() ([]byte, error)) ([]byte, error) {
+func (g *singleflightGroup) Do(key string, fn func() ([]byte, error)) (val []byte, err error) {
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*sfCall)
@@ -31,13 +32,19 @@ func (g *singleflightGroup) Do(key string, fn func() ([]byte, error)) ([]byte, e
 	g.m[key] = c
 	g.mu.Unlock()
 
+	defer func() {
+		if r := recover(); r != nil {
+			c.err = fmt.Errorf("singleflight panic: %v", r)
+			err = c.err
+			val = nil
+		}
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
+
 	c.val, c.err = fn()
-	c.wg.Done()
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-
 	return c.val, c.err
 }
 
@@ -54,6 +61,7 @@ type QueryCache struct {
 	maxSize int
 	ttl     time.Duration
 	sf      singleflightGroup
+	gen     uint64
 }
 
 // NewQueryCache creates a QueryCache with an upper entry bound and item TTL.
@@ -111,6 +119,7 @@ func (c *QueryCache) GetOrComputeWithTTL(key string, ttl time.Duration, computeF
 			delete(c.entries, key)
 			c.removeOrderKey(key)
 		}
+		startGen := c.gen
 		c.mu.Unlock()
 
 		data, err := computeFn()
@@ -119,6 +128,10 @@ func (c *QueryCache) GetOrComputeWithTTL(key string, ttl time.Duration, computeF
 		}
 
 		c.mu.Lock()
+		if c.gen != startGen {
+			c.mu.Unlock()
+			return data, nil
+		}
 		if _, exists := c.entries[key]; exists {
 			delete(c.entries, key)
 			c.removeOrderKey(key)
@@ -175,6 +188,7 @@ func (c *QueryCache) Invalidate() {
 
 	c.entries = make(map[string]cacheEntry, c.maxSize)
 	c.order = make([]string, 0, c.maxSize)
+	c.gen++
 }
 
 // Len returns the current number of entries in the cache.
