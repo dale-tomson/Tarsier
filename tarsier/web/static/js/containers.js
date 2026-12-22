@@ -66,6 +66,8 @@ default: return 3600;
 }
 function ContainersController(appStore) {
 let refreshTimer = null;
+let detailGen = 0;
+let chartGen = 0;
 const detailCharts = {};
 function destroyDetailCharts() {
 Object.keys(detailCharts).forEach(key => {
@@ -118,6 +120,8 @@ this.loadDetail(cName);
 }
 },
 detailUnmounted() {
+detailGen++;
+chartGen++;
 destroyDetailCharts();
 this.detailData = null;
 },
@@ -208,6 +212,7 @@ appStore.setRoute('container-detail', { container: name });
 },
 async loadDetail(name, silent = false) {
 if (!name) return;
+const gen = ++detailGen;
 this.detailContainerName = name;
 if (!silent) {
 this.detailLoading = true;
@@ -215,16 +220,22 @@ destroyDetailCharts();
 }
 try {
 const data = await appStore.apiFetch('/api/v1/containers/' + encodeURIComponent(name) + '?days=7');
+if (gen !== detailGen || this.detailContainerName !== name) return;
 this.detailData = data;
 this.detailLoading = false;
 setTimeout(() => {
+if (gen !== detailGen) return;
 this.renderDetailCharts(name);
 }, 50);
 } catch (e) {
+if (gen === detailGen) {
 this.detailLoading = false;
+}
 }
 },
 closeDetail() {
+detailGen++;
+chartGen++;
 this.detailModalOpen = false;
 this.detailData = null;
 destroyDetailCharts();
@@ -236,8 +247,8 @@ appStore.selectedLogSource = 'container:' + name;
 appStore.setRoute('logs', { container: name });
 },
 async renderDetailCharts(name) {
+const cGen = ++chartGen;
 if (!window.uPlot) return;
-destroyDetailCharts();
 const entity = 'container:' + name;
 const bucketSec = bucketSecondsForRange(appStore.timeRange);
 const now = Math.floor(Math.floor(Date.now() / 1000) / bucketSec) * bucketSec;
@@ -256,10 +267,19 @@ fetchMetric('mem_used'),
 fetchMetric('net_rx_bps'),
 fetchMetric('net_tx_bps')
 ]);
+if (cGen !== chartGen || this.detailContainerName !== name) return;
 const theme = window.ChartColors ? window.ChartColors.getTheme() : { text: '#475569', grid: '#e2e8f0' };
 const cpuEl = document.getElementById('detail-chart-cpu') || document.getElementById('modal-chart-cpu');
 if (cpuEl) {
 const cpuData = alignChartData([cpuPts]);
+const existing = detailCharts.cpu;
+if (existing && existing.root && existing.root.parentElement === cpuEl) {
+existing.setData(cpuData);
+} else {
+if (existing) {
+existing.destroy();
+delete detailCharts.cpu;
+}
 detailCharts.cpu = new window.uPlot({
 title: 'CPU Utilization (%)',
 width: cpuEl.clientWidth || 380,
@@ -274,9 +294,18 @@ axes: [
 ]
 }, cpuData, cpuEl);
 }
+}
 const memEl = document.getElementById('detail-chart-mem') || document.getElementById('modal-chart-mem');
 if (memEl) {
 const memData = alignChartData([memPts]);
+const existing = detailCharts.mem;
+if (existing && existing.root && existing.root.parentElement === memEl) {
+existing.setData(memData);
+} else {
+if (existing) {
+existing.destroy();
+delete detailCharts.mem;
+}
 detailCharts.mem = new window.uPlot({
 title: 'Memory Usage',
 width: memEl.clientWidth || 380,
@@ -291,9 +320,18 @@ axes: [
 ]
 }, memData, memEl);
 }
+}
 const netEl = document.getElementById('detail-chart-net') || document.getElementById('modal-chart-net');
 if (netEl) {
 const netData = alignChartData([rxPts, txPts]);
+const existing = detailCharts.net;
+if (existing && existing.root && existing.root.parentElement === netEl) {
+existing.setData(netData);
+} else {
+if (existing) {
+existing.destroy();
+delete detailCharts.net;
+}
 detailCharts.net = new window.uPlot({
 title: 'Network Throughput (RX / TX)',
 width: netEl.clientWidth || 780,
@@ -308,6 +346,7 @@ axes: [
 { stroke: theme.text, grid: { stroke: theme.grid, width: 1 }, values: (u, vals) => vals.map(v => (v != null ? formatBps(v) : '')) }
 ]
 }, netData, netEl);
+}
 }
 },
 formatBytes,
