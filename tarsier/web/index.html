@@ -156,6 +156,14 @@
         </ul>
       </nav>
       <main class="container-fluid" style="padding-top: 0;">
+        <article v-if="store.updateInfo" class="alert-card-firing" style="margin-bottom: 1.5rem; border-left: 4px solid #3b82f6; background-color: rgba(59, 130, 246, 0.08); display: flex; align-items: center; justify-content: space-between; gap: 1rem;">
+          <strong v-text="store.updateBannerText"></strong>
+          <a v-if="store.updateURL" :href="store.updateURL" target="_blank" rel="noopener noreferrer">
+            <small>
+              Release Notes &rarr;
+            </small>
+          </a>
+        </article>
         <section v-if="store.route === 'overview'" @vue:mounted="store.onOverviewMounted()" @vue:unmounted="store.onOverviewUnmounted()">
           <h2>
             System Overview

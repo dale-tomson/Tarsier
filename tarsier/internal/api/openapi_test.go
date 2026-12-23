@@ -37,6 +37,7 @@ func TestOpenAPISpecValidation(t *testing.T) {
 		"/api/v1/auth/me",
 		"/api/v1/system/config",
 		"/api/v1/system/health",
+		"/api/v1/system/update-check",
 		"/api/v1/system/reload",
 		"/api/v1/host/metrics",
 		"/api/v1/metrics/daily/summary",

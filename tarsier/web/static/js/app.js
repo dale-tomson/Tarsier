@@ -108,6 +108,20 @@ const u = this.user || '';
 if (!u) return '';
 return u.length > 10 ? u.slice(0, 7) + '...' : u;
 },
+get updateInfo() {
+const u = this.systemHealth && this.systemHealth.update;
+return (u && u.update_available) ? u : null;
+},
+get updateBannerText() {
+const u = this.updateInfo;
+if (!u) return '';
+return 'Update available: ' + (u.latest || 'unknown') + ' (current ' + (u.current || (this.systemHealth && this.systemHealth.version) || '') + ')';
+},
+get updateURL() {
+const url = this.updateInfo && this.updateInfo.url;
+if (!url || typeof url !== 'string') return '';
+return /^https:\/\/github\.com\/\S+$/.test(url) ? url : '';
+},
 closeDropdown(e) {
 if (!e) return;
 const el = e.target || e.currentTarget;
@@ -169,6 +183,7 @@ try {
 const data = await this.apiFetch('/api/v1/auth/me');
 this.authenticated = true;
 this.user = data.username || 'admin';
+this.loadHealth();
 if (this.route === 'overview') {
 this.onOverviewMounted();
 } else if (this.route === 'settings') {
@@ -215,6 +230,7 @@ this.user = data.username || this.loginForm.username;
 this.loginForm.password = '';
 this.loginForm.error = '';
 this.toast.show('Logged in successfully', 'success');
+this.loadHealth();
 if (this.route === 'overview') {
 this.onOverviewMounted();
 } else if (this.route === 'settings') {
