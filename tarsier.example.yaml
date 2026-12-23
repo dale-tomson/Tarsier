@@ -390,3 +390,50 @@ heartbeat:
   # HTTP request timeout for the ping.
   # Default: "10s"
   timeout: "10s"
+
+# ------------------------------------------------------------------------------
+# 12. Update Checker (DB-overridable: update_check)
+# ------------------------------------------------------------------------------
+# Sections retained, notifiers_public, update_check, and ingest can be overridden
+# at runtime from config.db via the Settings API/UI. A saved DB row wins over YAML.
+# Secrets (SMTP password, Discord webhook URL) stay in YAML/env only and are never
+# stored in config.db.
+update_check:
+  # Enable the outbound GitHub release check. Default: true
+  enabled: true
+
+  # Check interval. Minimum: "1h". Default: "24h"
+  interval: "24h"
+
+  # GitHub repository (owner/name) queried for the latest release.
+  # Default: "dale-tomson/Tarsier"
+  repo: "dale-tomson/Tarsier"
+
+# ------------------------------------------------------------------------------
+# 13. Request Ingest (DB-overridable: ingest)
+# ------------------------------------------------------------------------------
+ingest:
+  # Enable the request ingest endpoint and spool worker. Default: false
+  enabled: false
+
+  # Maximum bytes per append-only spool segment. Default: 8388608 (8 MiB)
+  segment_max_bytes: 8388608
+
+  # Total spool size cap; must be at least 2 * segment_max_bytes.
+  # Default: 268435456 (256 MiB)
+  max_spool_bytes: 268435456
+
+  # Maximum raw request rows retained before rollup/pruning. Default: 2000000
+  max_raw_rows: 2000000
+
+  # Maximum distinct normalized routes tracked. Default: 500
+  max_routes: 500
+
+  # Sampling fraction for ingest, > 0 and <= 1. Default: 1.0
+  sample_rate: 1.0
+
+  # Ingest rollup retention horizons (raw <= hourly <= daily).
+  retention:
+    raw: "7d"
+    hourly: "30d"
+    daily: "1825d"

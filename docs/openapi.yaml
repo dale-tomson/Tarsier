@@ -153,6 +153,104 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /api/v1/settings:
+    get:
+      summary: List editable runtime settings
+      description: Returns every DB-editable configuration section with its current value, source (yaml or db), and saved version.
+      tags:
+        - Settings
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Editable settings sections
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  $ref: "#/components/schemas/SettingsSection"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+
+  /api/v1/settings/{section}:
+    parameters:
+      - name: section
+        in: path
+        required: true
+        description: Editable section name (retention, notifiers_public, update_check, ingest).
+        schema:
+          type: string
+          enum: [retention, notifiers_public, update_check, ingest]
+    get:
+      summary: Get one editable settings section
+      description: Returns the effective value, source, and version for one allowlisted section.
+      tags:
+        - Settings
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Settings section
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsSection"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+    put:
+      summary: Save an editable settings section
+      description: Strict JSON validation (64 KiB limit), persists to config.db, hot-reloads subsystems, and reports startup-only keys that need a restart.
+      tags:
+        - Settings
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Saved section
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsSaveResponse"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "413":
+          description: Payload exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Reset an editable settings section
+      description: Deletes the saved row so the YAML/default value applies again and reloads the effective configuration.
+      tags:
+        - Settings
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Section reset to YAML
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsSaveResponse"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
   /api/v1/host/metrics:
     get:
       summary: Query host time-series metrics
@@ -1046,6 +1144,32 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    SettingsSection:
+      type: object
+      properties:
+        value:
+          type: object
+        source:
+          type: string
+          enum: [yaml, db]
+        version:
+          type: integer
+          example: 1
+
+    SettingsSaveResponse:
+      type: object
+      properties:
+        value:
+          type: object
+        version:
+          type: integer
+          example: 2
+        restart_required:
+          type: array
+          items:
+            type: string
+          example: [update_check.enabled]
+
     StatusResponse:
       type: object
       properties:

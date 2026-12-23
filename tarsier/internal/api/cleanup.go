@@ -405,12 +405,7 @@ func (s *Server) handleCleanupPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystemReload(w http.ResponseWriter, r *http.Request) {
-	configPath := s.configPath
-	if configPath == "" {
-		configPath = config.ResolveConfigPath("")
-	}
-
-	newCfg, err := config.Load(configPath)
+	newCfg, err := s.loadEffectiveConfig(r.Context())
 	if err != nil {
 		auth.WriteJSONError(w, http.StatusBadRequest, "config_invalid", fmt.Sprintf("configuration reload failed: %v", err))
 		return

@@ -55,10 +55,73 @@
       '</style>\n</head>\n<body>\n' + bodyHTML + '\n</body>\n</html>';
   }
 
+  const SETTINGS_SCHEMA = [
+    { key: 'retention', title: 'Retention', fields: [
+      { path: 'logs', label: 'Logs', type: 'text' },
+      { path: 'metrics_raw', label: 'Metrics Raw', type: 'text' },
+      { path: 'metrics_1m', label: 'Metrics 1m', type: 'text' },
+      { path: 'metrics_5m', label: 'Metrics 5m', type: 'text' },
+      { path: 'metrics_1d', label: 'Metrics 1d', type: 'text' },
+      { path: 'containers_exited', label: 'Containers Exited', type: 'text' }
+    ]},
+    { key: 'notifiers_public', title: 'Public Notifiers', fields: [
+      { path: 'email.enabled', label: 'Email Enabled', type: 'bool' },
+      { path: 'email.smtp_host', label: 'SMTP Host', type: 'text' },
+      { path: 'email.smtp_port', label: 'SMTP Port', type: 'number' },
+      { path: 'email.security', label: 'Security', type: 'text' },
+      { path: 'email.from', label: 'From', type: 'text' },
+      { path: 'email.to', label: 'Recipients (comma separated)', type: 'csv' },
+      { path: 'discord.enabled', label: 'Discord Enabled', type: 'bool' },
+      { path: 'discord.mention', label: 'Discord Mention', type: 'text' }
+    ]},
+    { key: 'update_check', title: 'Update Check', fields: [
+      { path: 'enabled', label: 'Enabled', type: 'bool' },
+      { path: 'interval', label: 'Interval', type: 'text' },
+      { path: 'repo', label: 'Repository', type: 'text' }
+    ]},
+    { key: 'ingest', title: 'Request Ingest', fields: [
+      { path: 'enabled', label: 'Enabled', type: 'bool' },
+      { path: 'segment_max_bytes', label: 'Segment Max Bytes', type: 'number' },
+      { path: 'max_spool_bytes', label: 'Max Spool Bytes', type: 'number' },
+      { path: 'max_raw_rows', label: 'Max Raw Rows', type: 'number' },
+      { path: 'max_routes', label: 'Max Routes', type: 'number' },
+      { path: 'sample_rate', label: 'Sample Rate', type: 'number' },
+      { path: 'retention.raw', label: 'Raw Retention', type: 'text' },
+      { path: 'retention.hourly', label: 'Hourly Retention', type: 'text' },
+      { path: 'retention.daily', label: 'Daily Retention', type: 'text' }
+    ]}
+  ];
+
+  function getPath(obj, path) {
+    return path.split('.').reduce(function(acc, key) {
+      if (acc === null || acc === undefined) return undefined;
+      return acc[key];
+    }, obj);
+  }
+
+  function setPath(obj, path, value) {
+    const parts = path.split('.');
+    let cur = obj;
+    for (let i = 0; i < parts.length; i++) {
+      const key = parts[i];
+      if (i === parts.length - 1) {
+        cur[key] = value;
+      } else {
+        if (!cur[key] || typeof cur[key] !== 'object') cur[key] = {};
+        cur = cur[key];
+      }
+    }
+  }
+
   function SettingsController(store) {
     return {
       history: [],
       historyLoading: false,
+      sections: [],
+      settingsLoading: false,
+      saving: {},
+      errors: {},
+      restartNotice: '',
       dryRunLoading: false,
       manualRunLoading: false,
       reloadLoading: false,
@@ -112,6 +175,106 @@
 
       mounted() {
         this.fetchHistory();
+        this.fetchEditableSettings();
+      },
+
+      async fetchEditableSettings() {
+        this.settingsLoading = true;
+        try {
+          const data = await store.apiFetch('/api/v1/settings');
+          const byKey = data || {};
+          this.sections = SETTINGS_SCHEMA.map(function(schema) {
+            const item = byKey[schema.key] || { value: {}, source: 'yaml', version: 0 };
+            return {
+              key: schema.key,
+              title: schema.title,
+              fields: schema.fields,
+              source: item.source || 'yaml',
+              version: item.version || 0,
+              draft: JSON.parse(JSON.stringify(item.value || {}))
+            };
+          });
+        } catch (err) {
+          this.sections = [];
+        } finally {
+          this.settingsLoading = false;
+        }
+      },
+
+      getField(sectionKey, path) {
+        const sec = this.sections.find(function(s) { return s.key === sectionKey; });
+        if (!sec) return '';
+        const val = getPath(sec.draft, path);
+        if (Array.isArray(val)) return val.join(', ');
+        if (val === undefined || val === null) return '';
+        return val;
+      },
+
+      setField(sectionKey, path, raw, type) {
+        const sec = this.sections.find(function(s) { return s.key === sectionKey; });
+        if (!sec) return;
+        let val = raw;
+        if (type === 'number') {
+          val = raw === '' ? 0 : Number(raw);
+        } else if (type === 'bool') {
+          val = !!raw;
+        } else if (type === 'csv') {
+          val = String(raw).split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+        }
+        setPath(sec.draft, path, val);
+      },
+
+      async saveSection(sectionKey) {
+        const sec = this.sections.find(function(s) { return s.key === sectionKey; });
+        if (!sec) return;
+        this.saving[sectionKey] = true;
+        this.errors[sectionKey] = '';
+        this.restartNotice = '';
+        try {
+          const res = await store.apiFetch('/api/v1/settings/' + encodeURIComponent(sectionKey), {
+            method: 'PUT',
+            body: sec.draft
+          });
+          const restart = res.restart_required || [];
+          if (restart.length) {
+            this.restartNotice = 'Restart required for: ' + restart.join(', ');
+          }
+          sec.source = 'db';
+          sec.version = res.version || sec.version;
+          if (res.value) sec.draft = JSON.parse(JSON.stringify(res.value));
+          store.toast.show('Settings saved', 'success', 3000);
+          await store.loadSettings();
+        } catch (err) {
+          this.errors[sectionKey] = (err && err.message) || 'Failed to save settings';
+        } finally {
+          this.saving[sectionKey] = false;
+        }
+      },
+
+      async resetSection(sectionKey) {
+        const sec = this.sections.find(function(s) { return s.key === sectionKey; });
+        if (!sec) return;
+        this.saving[sectionKey] = true;
+        this.errors[sectionKey] = '';
+        this.restartNotice = '';
+        try {
+          const res = await store.apiFetch('/api/v1/settings/' + encodeURIComponent(sectionKey), {
+            method: 'DELETE'
+          });
+          const restart = res.restart_required || [];
+          if (restart.length) {
+            this.restartNotice = 'Restart required for: ' + restart.join(', ');
+          }
+          sec.source = 'yaml';
+          sec.version = 0;
+          if (res.value) sec.draft = JSON.parse(JSON.stringify(res.value));
+          store.toast.show('Settings reset to YAML', 'success', 3000);
+          await store.loadSettings();
+        } catch (err) {
+          this.errors[sectionKey] = (err && err.message) || 'Failed to reset settings';
+        } finally {
+          this.saving[sectionKey] = false;
+        }
       },
 
       async fetchHistory() {

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dale-tomson/Tarsier/internal/alert"
@@ -39,6 +40,8 @@ func runTestConfig(configPath string) {
 		sanitized.Storage.Path, sanitized.Storage.LogsMaxSize, sanitized.Storage.MetricsMaxSize)
 	fmt.Printf("  Retention: logs=%s, metrics_raw=%s, metrics_1d=%s\n",
 		sanitized.Retention.Logs, sanitized.Retention.MetricsRaw, sanitized.Retention.Metrics1d)
+	fmt.Printf("  Note: sections %s may be overridden at runtime by config.db\n",
+		strings.Join(config.EditableSections, ", "))
 	os.Exit(0)
 }
 
@@ -525,6 +528,7 @@ func bootstrapLogs(ctx context.Context, cfg *config.Config, store *db.Store, log
 // serverParams bundles arguments required to construct the API server.
 type serverParams struct {
 	cfg                 *config.Config
+	settingsStore       *config.SettingsStore
 	configPath          string
 	store               *db.Store
 	ingestor            *metrics.Ingestor
@@ -543,6 +547,7 @@ type serverParams struct {
 func bootstrapServer(p serverParams) (*api.Server, error) {
 	return api.NewServer(api.ServerConfig{
 		Config:          p.cfg,
+		SettingsStore:   p.settingsStore,
 		ConfigDB:        p.store.Config,
 		MetricsDB:       p.store.Metrics,
 		HotCache:        p.ingestor.Cache(),
@@ -570,9 +575,12 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		},
 		ConfigPath: p.configPath,
 		Version:    Version,
-		OnReload: func(*config.Config) {
+		OnReload: func(newCfg *config.Config) {
 			if p.alerts != nil && p.alerts.sourceResolver != nil {
 				p.alerts.sourceResolver.Reset()
+			}
+			if p.cleanup != nil && p.cleanup.manager != nil {
+				p.cleanup.manager.SetConfig(newCfg)
 			}
 		},
 	})

@@ -105,6 +105,7 @@ func TestStore_OpenAndIsolation(t *testing.T) {
 		"cleanup_run",
 		"session",
 		"kv",
+		"setting",
 	}
 	for _, tbl := range expectedConfigTables {
 		assertTableExists(t, store.Config.RO, tbl)

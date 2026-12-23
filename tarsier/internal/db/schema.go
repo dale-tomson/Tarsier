@@ -137,6 +137,13 @@ var ConfigSchemaDDL = []string{
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	) WITHOUT ROWID;`,
+
+	`CREATE TABLE IF NOT EXISTS setting (
+		section TEXT PRIMARY KEY,
+		value_json TEXT NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;`,
 }
 
 // MetricsSchemaDDL contains idempotent DDL statements for metrics.db.

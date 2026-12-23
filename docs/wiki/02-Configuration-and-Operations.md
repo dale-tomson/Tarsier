@@ -144,6 +144,23 @@ Tarsier decodes YAML using `gopkg.in/yaml.v3` with `dec.KnownFields(true)`:
 | `cleanup.report.template` | `string` | `""` | Path to a custom Go `text/template` file (`""` uses built-in template). |
 | `cleanup.report.max_attachment` | `bytes` | `"8MiB"` | Maximum email report attachment size. |
 
+### `update_check` & `ingest`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `update_check.enabled` | `bool` | `true` | Enable periodic GitHub release check (DB-overridable). |
+| `update_check.interval` | `duration` | `"24h"` | Check interval, minimum `"1h"` (DB-overridable). |
+| `update_check.repo` | `string` | `"dale-tomson/Tarsier"` | GitHub `owner/repo` queried for latest release (DB-overridable). |
+| `ingest.enabled` | `bool` | `false` | Enable request ingest endpoint and spool worker (DB-overridable). |
+| `ingest.segment_max_bytes` | `int` | `8388608` | Spool segment size in bytes (DB-overridable). |
+| `ingest.max_spool_bytes` | `int` | `268435456` | Total spool cap; must be at least `2 * segment_max_bytes` (DB-overridable). |
+| `ingest.max_raw_rows` | `int` | `2000000` | Max raw request rows retained (DB-overridable). |
+| `ingest.max_routes` | `int` | `500` | Max distinct normalized routes (DB-overridable). |
+| `ingest.sample_rate` | `float` | `1.0` | Sampling fraction, `> 0` and `<= 1` (DB-overridable). |
+| `ingest.retention.raw` | `duration` | `"7d"` | Raw request retention (DB-overridable). |
+| `ingest.retention.hourly` | `duration` | `"30d"` | Hourly rollup retention (DB-overridable). |
+| `ingest.retention.daily` | `duration` | `"1825d"` | Daily rollup retention (DB-overridable). |
+
 ### `cache` & `heartbeat`
 
 | Key | Type | Default | Description |
@@ -250,6 +267,16 @@ Reload `tarsier.yaml` without restarting the container or dropping in-memory rin
 * **Signal:** `kill -HUP <pid>` (or `docker kill --signal=HUP tarsier`)
 
 Tarsier re-runs `ExpandEnv`, `KnownFields(true)`, and `Validate` before swapping configuration. Invalid edits are rejected without interrupting the running config.
+
+---
+
+## 6a. DB-Overridden Runtime Settings
+
+Editable sections (`retention`, `notifiers_public`, `update_check`, `ingest`) can be saved to `config.db` through the Settings page or `/api/v1/settings`. Precedence is: saved DB section > `tarsier.yaml` > built-in defaults. Deleting a section via **Reset to YAML** removes the DB row so the YAML value applies again.
+
+Secrets (`notifiers.email.username`, `notifiers.email.password`, `notifiers.discord.webhook_url`) live only in YAML and/or environment variables. They are never accepted by or returned from the settings API. `notifiers_public` exposes only non-secret fields (`enabled`, `smtp_host`, `smtp_port`, `security`, `from`, `to`, `mention`).
+
+`tarsier -test-config` validates the YAML file alone without opening a database. It prints a note listing the sections that `config.db` may override at startup. SIGHUP and `POST /api/v1/system/reload` re-read YAML and re-apply the DB overlay so saved settings are preserved.
 
 ---
 

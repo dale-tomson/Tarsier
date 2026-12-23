@@ -4,17 +4,19 @@ import "net/url"
 
 // Config represents the complete Tarsier configuration schema.
 type Config struct {
-	Server    ServerConfig    `yaml:"server" json:"server"`
-	Auth      AuthConfig      `yaml:"auth" json:"auth"`
-	Storage   StorageConfig   `yaml:"storage" json:"storage"`
-	Retention RetentionConfig `yaml:"retention" json:"retention"`
-	Host      HostConfig      `yaml:"host" json:"host"`
-	Docker    DockerConfig    `yaml:"docker" json:"docker"`
-	Logs      LogsConfig      `yaml:"logs" json:"logs"`
-	Notifiers NotifiersConfig `yaml:"notifiers" json:"notifiers"`
-	Cleanup   CleanupConfig   `yaml:"cleanup" json:"cleanup"`
-	Cache     CacheConfig     `yaml:"cache" json:"cache"`
-	Heartbeat HeartbeatConfig `yaml:"heartbeat" json:"heartbeat"`
+	Server      ServerConfig      `yaml:"server" json:"server"`
+	Auth        AuthConfig        `yaml:"auth" json:"auth"`
+	Storage     StorageConfig     `yaml:"storage" json:"storage"`
+	Retention   RetentionConfig   `yaml:"retention" json:"retention"`
+	Host        HostConfig        `yaml:"host" json:"host"`
+	Docker      DockerConfig      `yaml:"docker" json:"docker"`
+	Logs        LogsConfig        `yaml:"logs" json:"logs"`
+	Notifiers   NotifiersConfig   `yaml:"notifiers" json:"notifiers"`
+	Cleanup     CleanupConfig     `yaml:"cleanup" json:"cleanup"`
+	Cache       CacheConfig       `yaml:"cache" json:"cache"`
+	Heartbeat   HeartbeatConfig   `yaml:"heartbeat" json:"heartbeat"`
+	UpdateCheck UpdateCheckConfig `yaml:"update_check" json:"update_check"`
+	Ingest      IngestConfig      `yaml:"ingest" json:"ingest"`
 }
 
 type ServerConfig struct {
@@ -137,6 +139,28 @@ type HeartbeatConfig struct {
 	Timeout  string `yaml:"timeout" json:"timeout"`
 }
 
+type UpdateCheckConfig struct {
+	Enabled  *bool  `yaml:"enabled" json:"enabled"`
+	Interval string `yaml:"interval" json:"interval"`
+	Repo     string `yaml:"repo" json:"repo"`
+}
+
+type IngestConfig struct {
+	Enabled         *bool           `yaml:"enabled" json:"enabled"`
+	SegmentMaxBytes int64           `yaml:"segment_max_bytes" json:"segment_max_bytes"`
+	MaxSpoolBytes   int64           `yaml:"max_spool_bytes" json:"max_spool_bytes"`
+	MaxRawRows      int64           `yaml:"max_raw_rows" json:"max_raw_rows"`
+	MaxRoutes       int             `yaml:"max_routes" json:"max_routes"`
+	SampleRate      float64         `yaml:"sample_rate" json:"sample_rate"`
+	Retention       IngestRetention `yaml:"retention" json:"retention"`
+}
+
+type IngestRetention struct {
+	Raw    string `yaml:"raw" json:"raw"`
+	Hourly string `yaml:"hourly" json:"hourly"`
+	Daily  string `yaml:"daily" json:"daily"`
+}
+
 // boolPtr returns a pointer to a boolean value.
 func boolPtr(b bool) *bool {
 	return &b
@@ -239,6 +263,24 @@ func NewDefaultConfig() *Config {
 			URL:      "",
 			Interval: "5m",
 			Timeout:  "10s",
+		},
+		UpdateCheck: UpdateCheckConfig{
+			Enabled:  boolPtr(true),
+			Interval: "24h",
+			Repo:     "dale-tomson/Tarsier",
+		},
+		Ingest: IngestConfig{
+			Enabled:         boolPtr(false),
+			SegmentMaxBytes: 8 * 1024 * 1024,
+			MaxSpoolBytes:   256 * 1024 * 1024,
+			MaxRawRows:      2000000,
+			MaxRoutes:       500,
+			SampleRate:      1.0,
+			Retention: IngestRetention{
+				Raw:    "7d",
+				Hourly: "30d",
+				Daily:  "1825d",
+			},
 		},
 	}
 }
@@ -413,13 +455,50 @@ func (c *Config) ApplyDefaults() {
 	if c.Heartbeat.Timeout == "" {
 		c.Heartbeat.Timeout = def.Heartbeat.Timeout
 	}
+
+	if c.UpdateCheck.Enabled == nil {
+		c.UpdateCheck.Enabled = def.UpdateCheck.Enabled
+	}
+	if c.UpdateCheck.Interval == "" {
+		c.UpdateCheck.Interval = def.UpdateCheck.Interval
+	}
+	if c.UpdateCheck.Repo == "" {
+		c.UpdateCheck.Repo = def.UpdateCheck.Repo
+	}
+
+	if c.Ingest.Enabled == nil {
+		c.Ingest.Enabled = def.Ingest.Enabled
+	}
+	if c.Ingest.SegmentMaxBytes == 0 {
+		c.Ingest.SegmentMaxBytes = def.Ingest.SegmentMaxBytes
+	}
+	if c.Ingest.MaxSpoolBytes == 0 {
+		c.Ingest.MaxSpoolBytes = def.Ingest.MaxSpoolBytes
+	}
+	if c.Ingest.MaxRawRows == 0 {
+		c.Ingest.MaxRawRows = def.Ingest.MaxRawRows
+	}
+	if c.Ingest.MaxRoutes == 0 {
+		c.Ingest.MaxRoutes = def.Ingest.MaxRoutes
+	}
+	if c.Ingest.SampleRate == 0 {
+		c.Ingest.SampleRate = def.Ingest.SampleRate
+	}
+	if c.Ingest.Retention.Raw == "" {
+		c.Ingest.Retention.Raw = def.Ingest.Retention.Raw
+	}
+	if c.Ingest.Retention.Hourly == "" {
+		c.Ingest.Retention.Hourly = def.Ingest.Retention.Hourly
+	}
+	if c.Ingest.Retention.Daily == "" {
+		c.Ingest.Retention.Daily = def.Ingest.Retention.Daily
+	}
 }
 
-// Sanitized returns a deep copy of Config with sensitive credentials masked as "********".
-func (c *Config) Sanitized() *Config {
+// Clone returns a deep copy of Config.
+func (c *Config) Clone() *Config {
 	cp := *c
 
-	// Deep copy slices and pointers
 	cp.Server.TrustedProxies = append([]string(nil), c.Server.TrustedProxies...)
 	if c.Host.Enabled != nil {
 		b := *c.Host.Enabled
@@ -454,17 +533,6 @@ func (c *Config) Sanitized() *Config {
 	cp.Logs.Files = append([]LogFileConfig(nil), c.Logs.Files...)
 
 	cp.Notifiers.Email.To = append([]string(nil), c.Notifiers.Email.To...)
-	if cp.Notifiers.Email.Password != "" {
-		cp.Notifiers.Email.Password = "********"
-	}
-
-	if cp.Notifiers.Discord.WebhookURL != "" {
-		cp.Notifiers.Discord.WebhookURL = "********"
-	}
-
-	if cp.Heartbeat.URL != "" {
-		cp.Heartbeat.URL = redactURL(cp.Heartbeat.URL)
-	}
 
 	if c.Cleanup.Report.Enabled != nil {
 		b := *c.Cleanup.Report.Enabled
@@ -472,7 +540,31 @@ func (c *Config) Sanitized() *Config {
 	}
 	cp.Cleanup.Report.Channels = append([]string(nil), c.Cleanup.Report.Channels...)
 
+	if c.UpdateCheck.Enabled != nil {
+		b := *c.UpdateCheck.Enabled
+		cp.UpdateCheck.Enabled = &b
+	}
+	if c.Ingest.Enabled != nil {
+		b := *c.Ingest.Enabled
+		cp.Ingest.Enabled = &b
+	}
+
 	return &cp
+}
+
+// Sanitized returns a deep copy of Config with sensitive credentials masked as "********".
+func (c *Config) Sanitized() *Config {
+	cp := c.Clone()
+	if cp.Notifiers.Email.Password != "" {
+		cp.Notifiers.Email.Password = "********"
+	}
+	if cp.Notifiers.Discord.WebhookURL != "" {
+		cp.Notifiers.Discord.WebhookURL = "********"
+	}
+	if cp.Heartbeat.URL != "" {
+		cp.Heartbeat.URL = redactURL(cp.Heartbeat.URL)
+	}
+	return cp
 }
 
 func redactURL(raw string) string {
