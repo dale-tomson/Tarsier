@@ -191,6 +191,72 @@ var MetricsSchemaDDL = []string{
 		count INTEGER NOT NULL DEFAULT 1,
 		PRIMARY KEY(series_id, ts)
 	) WITHOUT ROWID;`,
+
+	`CREATE TABLE IF NOT EXISTS req_dict (
+		id INTEGER PRIMARY KEY,
+		kind INTEGER NOT NULL,
+		source_id INTEGER NOT NULL DEFAULT 0,
+		value TEXT NOT NULL,
+		UNIQUE(kind, source_id, value)
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS req_raw (
+		id INTEGER PRIMARY KEY,
+		ts INTEGER NOT NULL,
+		source_id INTEGER NOT NULL,
+		method INTEGER NOT NULL,
+		route_id INTEGER NOT NULL,
+		status INTEGER NOT NULL,
+		duration_ms INTEGER NOT NULL,
+		ip TEXT NOT NULL DEFAULT '',
+		ua_id INTEGER NOT NULL
+	);`,
+
+	`CREATE INDEX IF NOT EXISTS idx_req_raw_ts ON req_raw(ts);`,
+
+	`CREATE TABLE IF NOT EXISTS req_1h (
+		source_id INTEGER NOT NULL,
+		method INTEGER NOT NULL,
+		route_id INTEGER NOT NULL,
+		status_class INTEGER NOT NULL,
+		ua_family INTEGER NOT NULL,
+		ts INTEGER NOT NULL,
+		count INTEGER NOT NULL,
+		err_count INTEGER NOT NULL,
+		dur_sum INTEGER NOT NULL,
+		dur_min INTEGER NOT NULL,
+		dur_max INTEGER NOT NULL,
+		hist BLOB NOT NULL,
+		PRIMARY KEY(source_id, method, route_id, status_class, ua_family, ts)
+	) WITHOUT ROWID;`,
+
+	`CREATE INDEX IF NOT EXISTS idx_req_1h_ts ON req_1h(ts);`,
+
+	`CREATE TABLE IF NOT EXISTS req_1d (
+		source_id INTEGER NOT NULL,
+		method INTEGER NOT NULL,
+		route_id INTEGER NOT NULL,
+		status_class INTEGER NOT NULL,
+		ua_family INTEGER NOT NULL,
+		ts INTEGER NOT NULL,
+		count INTEGER NOT NULL,
+		err_count INTEGER NOT NULL,
+		dur_sum INTEGER NOT NULL,
+		dur_min INTEGER NOT NULL,
+		dur_max INTEGER NOT NULL,
+		hist BLOB NOT NULL,
+		PRIMARY KEY(source_id, method, route_id, status_class, ua_family, ts)
+	) WITHOUT ROWID;`,
+
+	`CREATE INDEX IF NOT EXISTS idx_req_1d_ts ON req_1d(ts);`,
+
+	`CREATE TABLE IF NOT EXISTS ingest_cursor (
+		id INTEGER PRIMARY KEY CHECK(id = 1),
+		segment INTEGER NOT NULL,
+		offset INTEGER NOT NULL
+	);`,
+
+	`INSERT OR IGNORE INTO ingest_cursor (id, segment, offset) VALUES (1, 1, 0);`,
 }
 
 // migrate executes DDL statements sequentially against db.
