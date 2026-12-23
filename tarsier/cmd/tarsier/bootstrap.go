@@ -22,6 +22,7 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/metrics"
 	"github.com/dale-tomson/Tarsier/internal/model"
+	"github.com/dale-tomson/Tarsier/internal/update"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -541,6 +542,26 @@ type serverParams struct {
 	limiter             *auth.RateLimiter
 	alerts              *alertingComponents
 	cleanup             *cleanupComponents
+	updateChecker       *update.Checker
+}
+
+// bootstrapUpdateChecker constructs and starts the GitHub release checker when enabled.
+func bootstrapUpdateChecker(ctx context.Context, cfg *config.Config, store *db.Store) *update.Checker {
+	interval := 24 * time.Hour
+	if d, err := config.ParseDuration(cfg.UpdateCheck.Interval); err == nil && d > 0 {
+		interval = d
+	}
+	enabled := cfg.UpdateCheck.Enabled == nil || *cfg.UpdateCheck.Enabled
+	checker := update.New(ctx, update.Options{
+		Version:  Version,
+		Repo:     cfg.UpdateCheck.Repo,
+		Interval: interval,
+		Enabled:  enabled,
+		ConfigDB: store.Config,
+		Clock:    model.SystemClock{},
+	})
+	checker.Start(ctx)
+	return checker
 }
 
 // bootstrapServer builds the HTTP API server.
@@ -563,6 +584,7 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		StateMachine:    p.alerts.stateMachine,
 		Dispatcher:      p.alerts.dispatcher,
 		Heartbeat:       p.alerts.heartbeatWorker,
+		UpdateChecker:   p.updateChecker,
 		CleanupManager:  p.cleanup.manager,
 		ReportBuilder:   p.cleanup.reportBuilder,
 		Deliverer:       p.cleanup.deliverer,

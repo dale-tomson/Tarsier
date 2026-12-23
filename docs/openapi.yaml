@@ -133,6 +133,36 @@ paths:
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
 
+  /api/v1/system/update-check:
+    post:
+      summary: Run update check now
+      description: Queries the latest GitHub release immediately and returns the resulting status. Rate-limited to one call per minute.
+      tags:
+        - Health & System
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Update check result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateStatus"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "429":
+          description: Update check called within the last minute
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Update checking is disabled or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/system/reload:
     post:
       summary: Hot reload configuration
@@ -1343,6 +1373,28 @@ components:
               type: integer
             metrics_max_bytes:
               type: integer
+        update:
+          $ref: "#/components/schemas/UpdateStatus"
+
+    UpdateStatus:
+      type: object
+      properties:
+        current:
+          type: string
+          example: "1.3.2"
+        latest:
+          type: string
+          example: "1.4.0"
+        url:
+          type: string
+          example: "https://github.com/dale-tomson/Tarsier/releases/tag/v1.4.0"
+        update_available:
+          type: boolean
+        checked_at:
+          type: string
+          format: date-time
+        error:
+          type: string
 
     TimeSeriesPoint:
       type: object

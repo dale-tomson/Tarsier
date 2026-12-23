@@ -131,6 +131,8 @@ func main() {
 	}
 	defer stopCleanup()
 
+	updateChecker := bootstrapUpdateChecker(ctx, cfg, store)
+
 	server, err := bootstrapServer(serverParams{
 		cfg:                 cfg,
 		settingsStore:       settingsStore,
@@ -146,6 +148,7 @@ func main() {
 		limiter:             limiter,
 		alerts:              alerting,
 		cleanup:             cleanupSubsystem,
+		updateChecker:       updateChecker,
 	})
 	if err != nil {
 		log.Fatalf("Fatal: failed to initialize HTTP server: %v", err)

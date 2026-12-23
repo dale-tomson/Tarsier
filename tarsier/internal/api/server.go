@@ -24,6 +24,7 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/metrics"
 	"github.com/dale-tomson/Tarsier/internal/model"
+	"github.com/dale-tomson/Tarsier/internal/update"
 )
 
 // ServerConfig provides dependencies for the API and static server.
@@ -46,6 +47,7 @@ type ServerConfig struct {
 	StateMachine    *alert.StateMachine
 	Dispatcher      *alert.Dispatcher
 	Heartbeat       *alert.HeartbeatWorker
+	UpdateChecker   *update.Checker
 	CleanupManager  *cleanup.CleanupManager
 	ReportBuilder   *cleanup.ReportBuilder
 	Deliverer       *cleanup.ReportDeliverer
@@ -72,6 +74,7 @@ type SystemHealthResponse struct {
 	Databases           map[string]DBHealth    `json:"databases"`
 	Memory              MemoryHealth           `json:"memory"`
 	Heartbeat           *alert.HeartbeatStatus `json:"heartbeat,omitempty"`
+	Update              *update.Status         `json:"update,omitempty"`
 	Storage             *StorageHealth         `json:"storage,omitempty"`
 	CleanupWarning      *CleanupWarningStatus  `json:"cleanup_warning,omitempty"`
 	LogEvaluatorDropped uint64                 `json:"log_evaluator_dropped"`
@@ -113,6 +116,7 @@ type Server struct {
 	stateMachine          *alert.StateMachine
 	dispatcher            *alert.Dispatcher
 	heartbeat             *alert.HeartbeatWorker
+	updateChecker         *update.Checker
 	cleanupManager        *cleanup.CleanupManager
 	reportBuilder         *cleanup.ReportBuilder
 	deliverer             *cleanup.ReportDeliverer
@@ -190,6 +194,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		stateMachine:        sc.StateMachine,
 		dispatcher:          sc.Dispatcher,
 		heartbeat:           sc.Heartbeat,
+		updateChecker:       sc.UpdateChecker,
 		cleanupManager:      sc.CleanupManager,
 		reportBuilder:       sc.ReportBuilder,
 		deliverer:           sc.Deliverer,
@@ -267,6 +272,7 @@ func (s *Server) setupRoutes() {
 
 				authGroup.Get("/system/config", s.handleSystemConfig)
 				authGroup.Get("/system/health", s.handleSystemHealth)
+				authGroup.Post("/system/update-check", s.handleUpdateCheck)
 
 				authGroup.Get("/host/metrics", s.handleHostMetrics)
 				authGroup.Get("/metrics/daily/summary", s.handleDailySummary)
@@ -466,6 +472,10 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.logDroppedFunc != nil {
 		resp.LogEvaluatorDropped = s.logDroppedFunc()
+	}
+	if s.updateChecker != nil && updateCheckEnabled(s.getCfg()) {
+		st := s.updateChecker.Status()
+		resp.Update = &st
 	}
 
 	auth.WriteJSON(w, http.StatusOK, resp)

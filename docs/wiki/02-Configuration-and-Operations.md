@@ -161,6 +161,8 @@ Tarsier decodes YAML using `gopkg.in/yaml.v3` with `dec.KnownFields(true)`:
 | `ingest.retention.hourly` | `duration` | `"30d"` | Hourly rollup retention (DB-overridable). |
 | `ingest.retention.daily` | `duration` | `"1825d"` | Daily rollup retention (DB-overridable). |
 
+`update_check` makes one outbound HTTPS GET to `https://api.github.com/repos/{repo}/releases/latest` with a `User-Agent` carrying the running Tarsier version. It never downloads or installs anything. Air-gapped deployments should set `update_check.enabled: false`.
+
 ### `cache` & `heartbeat`
 
 | Key | Type | Default | Description |
