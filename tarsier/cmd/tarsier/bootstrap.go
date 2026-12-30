@@ -85,17 +85,37 @@ func bootstrapIngest(ctx context.Context, cfg *config.Config, store *db.Store) (
 		return nil, nil, nil, fmt.Errorf("failed to initialize ingest worker: %w", err)
 	}
 
+	rollup := ingest.NewRollupEngine(store.Metrics, store.Config, time.Now)
+	loc := time.UTC
+	if cfg.Server.Timezone != "" {
+		if loaded, loadErr := time.LoadLocation(cfg.Server.Timezone); loadErr == nil {
+			loc = loaded
+		}
+	}
+	rollup.SetLocation(loc)
+
 	workerCtx, cancelWorker := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		worker.Run(workerCtx)
 	}()
+	rollupDone := make(chan struct{})
+	go func() {
+		defer close(rollupDone)
+		rollup.Start(workerCtx)
+	}()
 
 	cleanupFn := func() {
 		cancelWorker()
+		allDone := make(chan struct{})
+		go func() {
+			<-done
+			<-rollupDone
+			close(allDone)
+		}()
 		select {
-		case <-done:
+		case <-allDone:
 		case <-time.After(5 * time.Second):
 			log.Printf("Warning: timed out waiting for ingest worker shutdown")
 		}

@@ -438,7 +438,140 @@ func (e *RetentionExecutor) PruneTableChunked(
 	return stats, nil
 }
 
-// PruneMetrics prunes expired rows from sample_raw, sample_1m, sample_5m in metrics.db.
+const ingestRolled1hKVKey = "ingest_rolled_1h"
+
+// effectiveRawCutoff clamps the raw retention cutoff to the completed hourly rollup
+// watermark. Without a watermark no raw rows may be deleted.
+func effectiveRawCutoff(ctx context.Context, configRO *sql.DB, cutoffTS int64) int64 {
+	if cutoffTS <= 0 || configRO == nil {
+		return 0
+	}
+	var raw string
+	if err := configRO.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?;`, ingestRolled1hKVKey).Scan(&raw); err != nil {
+		return 0
+	}
+	watermark, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || watermark <= 0 {
+		return 0
+	}
+	rolledThrough := watermark + 3600
+	if cutoffTS > rolledThrough {
+		return rolledThrough
+	}
+	return cutoffTS
+}
+
+// PruneRequestTiers prunes expired req_raw, req_1h, and req_1d rows and removes
+// dictionary entries left unused after the daily purge.
+func (e *RetentionExecutor) PruneRequestTiers(ctx context.Context, plan RetentionPlan) (int64, error) {
+	if e.metricsDB == nil {
+		return 0, nil
+	}
+
+	var total int64
+	rawCutoff := plan.RequestRawCutoffTS
+	if rawCutoff > 0 {
+		var configRO *sql.DB
+		if e.configDB != nil {
+			configRO = e.configDB.RO
+		}
+		rawCutoff = effectiveRawCutoff(ctx, configRO, rawCutoff)
+	}
+	if rawCutoff > 0 {
+		stats, err := e.PruneTableChunked(ctx, e.metricsDB, "req_raw", "ts", false, rawCutoff)
+		if err != nil && !strings.Contains(err.Error(), "no such table") {
+			return total, err
+		}
+		total += stats.RowsDeleted
+	}
+	if plan.Request1hCutoffTS > 0 {
+		deleted, err := e.pruneRequestSummaryTable(ctx, "req_1h", plan.Request1hCutoffTS)
+		if err != nil && !strings.Contains(err.Error(), "no such table") {
+			return total, err
+		}
+		total += deleted
+	}
+	if plan.Request1dCutoffTS > 0 {
+		deleted, err := e.pruneRequestSummaryTable(ctx, "req_1d", plan.Request1dCutoffTS)
+		if err != nil && !strings.Contains(err.Error(), "no such table") {
+			return total, err
+		}
+		total += deleted
+
+		dictDeleted, err := e.pruneUnusedRequestDict(ctx)
+		if err != nil && !strings.Contains(err.Error(), "no such table") {
+			return total, err
+		}
+		total += dictDeleted
+	}
+	return total, nil
+}
+
+func (e *RetentionExecutor) pruneRequestSummaryTable(ctx context.Context, table string, cutoffTS int64) (int64, error) {
+	var total int64
+	query := fmt.Sprintf(`
+		DELETE FROM %s
+		WHERE (source_id, method, route_id, status_class, ua_family, ts) IN (
+			SELECT source_id, method, route_id, status_class, ua_family, ts FROM %s
+			WHERE ts < ?
+			ORDER BY ts ASC
+			LIMIT ?
+		);`, table, table)
+
+	for {
+		if ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		var rowsAffected int64
+		err := e.metricsDB.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			res, execErr := tx.ExecContext(txCtx, query, cutoffTS, e.batchSize)
+			if execErr != nil {
+				return execErr
+			}
+			rowsAffected, execErr = res.RowsAffected()
+			return execErr
+		})
+		if err != nil {
+			return total, fmt.Errorf("prune table %s: %w", table, err)
+		}
+		total += rowsAffected
+		if rowsAffected < int64(e.batchSize) {
+			break
+		}
+		if err := e.sleeper(ctx, e.batchPause); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (e *RetentionExecutor) pruneUnusedRequestDict(ctx context.Context) (int64, error) {
+	var deleted int64
+	err := e.metricsDB.ExecWrite(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(txCtx, `
+			DELETE FROM req_dict
+			WHERE id NOT IN (
+				SELECT source_id FROM req_raw
+				UNION SELECT route_id FROM req_raw
+				UNION SELECT ua_id FROM req_raw
+				UNION SELECT source_id FROM req_1h
+				UNION SELECT route_id FROM req_1h
+				UNION SELECT source_id FROM req_1d
+				UNION SELECT route_id FROM req_1d
+			);`)
+		if err != nil {
+			return err
+		}
+		deleted, err = res.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("prune req_dict: %w", err)
+	}
+	return deleted, nil
+}
+
+// PruneMetrics prunes expired rows from sample_* and req_* tables in metrics.db.
 func (e *RetentionExecutor) PruneMetrics(ctx context.Context, plan RetentionPlan) (int64, error) {
 	if e.metricsDB == nil {
 		return 0, nil
@@ -481,6 +614,12 @@ func (e *RetentionExecutor) PruneMetrics(ctx context.Context, plan RetentionPlan
 		}
 		totalPruned += stats.RowsDeleted
 	}
+
+	reqPruned, err := e.PruneRequestTiers(ctx, plan)
+	if err != nil {
+		return totalPruned, err
+	}
+	totalPruned += reqPruned
 
 	return totalPruned, nil
 }

@@ -459,6 +459,28 @@ func (m *CleanupManager) ComputeRetentionPlan(now time.Time, dryRun bool) (Reten
 		}
 	}
 
+	// Request ingest tier cutoffs, with raw clamped to the hourly rollup watermark.
+	if cfg.Ingest.Retention.Raw != "" {
+		if d, err := config.ParseDuration(cfg.Ingest.Retention.Raw); err == nil && d > 0 {
+			plan.RequestRawCutoffTS = now.Add(-d).Unix()
+			var configRO *sql.DB
+			if m.store != nil && m.store.Config != nil {
+				configRO = m.store.Config.RO
+			}
+			plan.RequestRawCutoffTS = effectiveRawCutoff(context.Background(), configRO, plan.RequestRawCutoffTS)
+		}
+	}
+	if cfg.Ingest.Retention.Hourly != "" {
+		if d, err := config.ParseDuration(cfg.Ingest.Retention.Hourly); err == nil && d > 0 {
+			plan.Request1hCutoffTS = now.Add(-d).Unix()
+		}
+	}
+	if cfg.Ingest.Retention.Daily != "" {
+		if d, err := config.ParseDuration(cfg.Ingest.Retention.Daily); err == nil && d > 0 {
+			plan.Request1dCutoffTS = now.Add(-d).Unix()
+		}
+	}
+
 	// 6. Events cutoff (defaults to 30d or Rollup5m cutoff)
 	if plan.Rollup5mCutoff > 0 {
 		plan.EventsCutoffTS = plan.Rollup5mCutoff

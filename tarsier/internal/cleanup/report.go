@@ -27,6 +27,9 @@ type RetentionPlan struct {
 	Rollup1dCutoff     int64 // Unix seconds for metrics.db sample_1d
 	EventsCutoffTS     int64 // Unix seconds for config.db container_event / alert_event
 	ContainersCutoffTS int64 // Unix seconds for config.db exited container pruning
+	RequestRawCutoffTS int64 // Unix seconds for metrics.db req_raw
+	Request1hCutoffTS  int64 // Unix seconds for metrics.db req_1h
+	Request1dCutoffTS  int64 // Unix seconds for metrics.db req_1d
 	ExpiredChunks      []ExpiredChunkFile
 }
 
@@ -84,6 +87,9 @@ type PreCleanupReport struct {
 	TopErrorPatterns  []PatternSummary           `json:"top_error_patterns"`
 	ContainerActivity []ContainerLifecycleDigest `json:"container_activity"`
 	MetricSummaries   []MetricDigest             `json:"metric_summaries"`
+	RequestRawRows    int64                      `json:"request_raw_rows"`
+	Request1hRows     int64                      `json:"request_1h_rows"`
+	Request1dRows     int64                      `json:"request_1d_rows"`
 	AlertsFired       int64                      `json:"alerts_fired"`
 	Truncated         bool                       `json:"truncated"`
 	TruncationNote    string                     `json:"truncation_note"`
@@ -303,6 +309,7 @@ func (b *ReportBuilder) Build(ctx context.Context, plan RetentionPlan) (PreClean
 		if err == nil {
 			report.MetricSummaries = metricSummaries
 		}
+		report.RequestRawRows, report.Request1hRows, report.Request1dRows = b.queryRequestTierCounts(ctx, plan)
 	}
 
 	// 3. Query Config DB window summaries (container events, alert events)
@@ -473,6 +480,24 @@ func (b *ReportBuilder) queryMetricSummaries(ctx context.Context, plan Retention
 	}
 
 	return results, nil
+}
+
+func (b *ReportBuilder) queryRequestTierCounts(ctx context.Context, plan RetentionPlan) (int64, int64, int64) {
+	rawCutoff := effectiveRawCutoff(ctx, b.configRO, plan.RequestRawCutoffTS)
+	return countRowsBefore(ctx, b.metricsRO, "req_raw", rawCutoff),
+		countRowsBefore(ctx, b.metricsRO, "req_1h", plan.Request1hCutoffTS),
+		countRowsBefore(ctx, b.metricsRO, "req_1d", plan.Request1dCutoffTS)
+}
+
+func countRowsBefore(ctx context.Context, db *sql.DB, table string, cutoffTS int64) int64 {
+	if db == nil || cutoffTS <= 0 {
+		return 0
+	}
+	var count int64
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE ts < ?;`, table), cutoffTS).Scan(&count); err != nil {
+		return 0
+	}
+	return count
 }
 
 func (b *ReportBuilder) queryContainerEvents(ctx context.Context, cutoffTS int64) ([]ContainerLifecycleDigest, error) {
