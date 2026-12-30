@@ -67,6 +67,21 @@ curl -fsS -b cookies.txt http://127.0.0.1:8080/api/v1/system/health
 | `GET` | `/api/v1/logs` | Queries single-source logs (`source`, `q`, `regex`, `level`, `stream`, `from`, `to`, `cursor`, `limit`). |
 | `GET` | `/api/v1/logs/context` | Returns `±20` surrounding log lines around a specific record ID. |
 
+### Request Ingest & Analytics
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/ingest/requests` | Bearer API key | Accepts JSON array or NDJSON request records (max 500 records, 1 MiB). |
+| `GET` | `/api/v1/ingest/keys` | Cookie | Lists ingest API key metadata (no secrets). |
+| `POST` | `/api/v1/ingest/keys` | Cookie | Creates an ingest API key and returns the full key once. |
+| `DELETE` | `/api/v1/ingest/keys/{id}` | Cookie | Revokes an ingest API key. |
+| `GET` | `/api/v1/requests/summary` | Cookie | Time buckets with count, errors, avg/min/max, p50/p95/p99 (`source`, `method`, `route`, `from`, `to`, `tier`, `group`). |
+| `GET` | `/api/v1/requests/routes` | Cookie | Top routes with `sort=count\|errors\|p95` and `limit` up to 200. |
+| `GET` | `/api/v1/requests/clients` | Cookie | UA family totals plus top UA labels and IPs from raw rows only. |
+| `GET` | `/api/v1/requests/recent` | Cookie | Latest raw request rows filtered by `status_class`. |
+
+See [8. Request Ingest & Analytics](08-Request-Ingestor) for API key usage, curl and client examples, retention tiers, and the privacy note on IP storage.
+
 ### Alerting
 
 | Method | Path | Description |

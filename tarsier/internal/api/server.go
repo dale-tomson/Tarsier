@@ -370,6 +370,12 @@ func (s *Server) setupRoutes() {
 				authGroup.Post("/ingest/keys", s.handleCreateIngestKey)
 				authGroup.Get("/ingest/keys", s.handleListIngestKeys)
 				authGroup.Delete("/ingest/keys/{id}", s.handleRevokeIngestKey)
+
+				// Request ingest query API
+				authGroup.Get("/requests/summary", s.handleRequestSummary)
+				authGroup.Get("/requests/routes", s.handleRequestRoutes)
+				authGroup.Get("/requests/clients", s.handleRequestClients)
+				authGroup.Get("/requests/recent", s.handleRequestRecent)
 			})
 		}
 	})

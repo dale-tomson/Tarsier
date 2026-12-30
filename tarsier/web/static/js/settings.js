@@ -126,6 +126,15 @@
       manualRunLoading: false,
       reloadLoading: false,
 
+      // Ingest keys
+      ingestKeys: [],
+      ingestKeysLoading: false,
+      newKeyName: '',
+      newKeySource: '',
+      createdKey: '',
+      keyError: '',
+      keyCreating: false,
+
       // Stored Report Modal
       reportModalOpen: false,
       reportLoading: false,
@@ -146,6 +155,15 @@
 
       formatBytes: formatBytes,
       formatDuration: formatDuration,
+
+      formatUnixTime(ts) {
+        if (!ts) return 'Never';
+        try {
+          return new Date(ts * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+        } catch (e) {
+          return String(ts);
+        }
+      },
 
       getReportSrcdoc() {
         if (!this.selectedReport || !this.selectedReport.report_body) return '';
@@ -176,6 +194,64 @@
       mounted() {
         this.fetchHistory();
         this.fetchEditableSettings();
+        this.fetchIngestKeys();
+      },
+
+      async fetchIngestKeys() {
+        this.ingestKeysLoading = true;
+        try {
+          const data = await store.apiFetch('/api/v1/ingest/keys');
+          this.ingestKeys = Array.isArray(data) ? data : [];
+        } catch (err) {
+          this.ingestKeys = [];
+        } finally {
+          this.ingestKeysLoading = false;
+        }
+      },
+
+      async createIngestKey() {
+        if (!this.newKeyName.trim()) {
+          this.keyError = 'Key name is required';
+          return;
+        }
+        this.keyCreating = true;
+        this.keyError = '';
+        this.createdKey = '';
+        try {
+          const res = await store.apiFetch('/api/v1/ingest/keys', {
+            method: 'POST',
+            body: {
+              name: this.newKeyName.trim(),
+              source: this.newKeySource.trim()
+            }
+          });
+          this.createdKey = (res && res.key) || '';
+          this.newKeyName = '';
+          this.newKeySource = '';
+          store.toast.show('Ingest key created', 'success', 3000);
+          await this.fetchIngestKeys();
+        } catch (err) {
+          this.keyError = (err && err.message) || 'Failed to create ingest key';
+        } finally {
+          this.keyCreating = false;
+        }
+      },
+
+      dismissCreatedKey() {
+        this.createdKey = '';
+      },
+
+      async revokeIngestKey(id) {
+        if (!id) return;
+        try {
+          await store.apiFetch('/api/v1/ingest/keys/' + encodeURIComponent(id), {
+            method: 'DELETE'
+          });
+          store.toast.show('Ingest key revoked', 'success', 3000);
+          await this.fetchIngestKeys();
+        } catch (err) {
+          // Toast is shown by store.apiFetch
+        }
       },
 
       async fetchEditableSettings() {
