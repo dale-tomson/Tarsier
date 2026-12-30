@@ -70,6 +70,12 @@ METRIC SUMMARIES
 {{- else }}
 No expiring metric samples.
 {{- end }}
+
+REQUEST TIER PURGE
+--------------------------------------------------------------------------------
+Request Raw Rows : {{ .RequestRawRows }}
+Request 1h Rows  : {{ .Request1hRows }}
+Request 1d Rows  : {{ .Request1dRows }}
 `
 
 // DefaultHTMLTemplate is the built-in HTML template (rendered via html/template for XSS protection).
@@ -200,6 +206,30 @@ const DefaultHTMLTemplate = `<!DOCTYPE html>
   {{- else }}
     <p><em>No expiring metric samples.</em></p>
   {{- end }}
+
+  <h2>Request Tier Purge</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Tier</th>
+        <th>Rows</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Raw</td>
+        <td>{{ .RequestRawRows }}</td>
+      </tr>
+      <tr>
+        <td>Hourly</td>
+        <td>{{ .Request1hRows }}</td>
+      </tr>
+      <tr>
+        <td>Daily</td>
+        <td>{{ .Request1dRows }}</td>
+      </tr>
+    </tbody>
+  </table>
 </body>
 </html>
 `
