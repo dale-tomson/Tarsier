@@ -238,3 +238,42 @@ func TestIngestAPI_DisabledReturns404(t *testing.T) {
 		t.Fatalf("disabled ingest status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestIngestAPI_HealthIncludesWorkerStats(t *testing.T) {
+	srv, store, cookie, spool := setupIngestAPITestServer(t, true)
+	worker, err := ingest.NewWorker(context.Background(), ingest.WorkerConfig{
+		Spool:      spool,
+		MetricsDB:  store.Metrics,
+		MaxRawRows: 1000,
+		MaxRoutes:  500,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	srv.ingestWorker = worker
+	line := []byte(`{"source":"checkout","method":"GET","path":"/users/1","status":200,"duration_ms":1}`)
+	if err := spool.Append([][]byte{line}); err != nil {
+		t.Fatalf("spool.Append: %v", err)
+	}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+
+	cookieHeader := cookie.Name + "=" + cookie.Value
+	rec := doIngestAPIRequest(t, srv, http.MethodGet, "/api/v1/system/health", "", "", cookieHeader, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Ingest *ingest.WorkerStats `json:"ingest"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if resp.Ingest == nil {
+		t.Fatalf("health response missing ingest stats: %s", rec.Body.String())
+	}
+	if resp.Ingest.Accepted != 1 || resp.Ingest.RowsWritten != 1 || resp.Ingest.Poison != 0 || resp.Ingest.RejectedFull != 0 || resp.Ingest.LagBytes != 0 {
+		t.Fatalf("health ingest stats = %+v", *resp.Ingest)
+	}
+}
