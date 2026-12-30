@@ -433,6 +433,7 @@ ingest:
   sample_rate: 1.0
 
   # Ingest rollup retention horizons (raw <= hourly <= daily).
+  # daily is the purge horizon of the long-term request summary.
   retention:
     raw: "7d"
     hourly: "30d"

@@ -24,9 +24,11 @@
     </script>
     <script src="/static/js/logs.js">
     </script>
+    <script src="/static/js/requests.js">
+    </script>
     <script src="/static/js/alerts.js">
     </script>
-    <script src="/static/js/settings.js?v=3">
+    <script src="/static/js/settings.js?v=4">
     </script>
   </head>
   <body v-scope>
@@ -95,6 +97,11 @@
           <li>
             <a href="#logs" :class="{ active: store.route === 'logs' }" @click="store.setRoute('logs')">
               Logs
+            </a>
+          </li>
+          <li>
+            <a href="#requests" :class="{ active: store.route === 'requests' }" @click="store.setRoute('requests')">
+              Requests
             </a>
           </li>
           <li>
@@ -1254,6 +1261,210 @@ v-text="ctxEntry.level.toUpperCase()">
             </article>
           </dialog>
         </section>
+        <section v-if="store.route === 'requests'" @vue:mounted="requestsView.mounted()" @vue:unmounted="requestsView.unmounted()">
+          <h2>
+            Requests
+          </h2>
+          <article>
+            <header style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+              <h4 style="margin-bottom:0;">
+                Request Telemetry
+              </h4>
+              <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+                <label style="margin:0; display:flex; align-items:center; gap:0.35rem;">
+                  <span>Source</span>
+                  <select v-model="requestsView.source" @change="requestsView.onFilterChange()" aria-label="Request source" style="margin:0;">
+                    <option value="">
+                      All sources
+                    </option>
+                    <option v-for="s in requestsView.sources" :key="s" :value="s" v-text="s">
+                    </option>
+                  </select>
+                </label>
+                <label style="margin:0; display:flex; align-items:center; gap:0.35rem;">
+                  <span>Range</span>
+                  <select v-model="requestsView.range" @change="requestsView.onFilterChange()" aria-label="Request time range" style="margin:0;">
+                    <option value="1h">
+                      1h
+                    </option>
+                    <option value="6h">
+                      6h
+                    </option>
+                    <option value="24h">
+                      24h
+                    </option>
+                    <option value="7d">
+                      7d
+                    </option>
+                    <option value="30d">
+                      30d
+                    </option>
+                  </select>
+                </label>
+              </div>
+            </header>
+            <p v-if="requestsView.error" style="color:#dc2626;" v-text="requestsView.error">
+            </p>
+            <p v-if="requestsView.summary">
+              Tier:
+              <span class="badge badge-info" v-text="requestsView.summary.tier">
+              </span>
+              Group:
+              <span class="badge badge-muted" v-text="requestsView.summary.group">
+              </span>
+            </p>
+            <h5>
+              Summary
+            </h5>
+            <table class="striped" style="font-size:0.85rem;">
+              <thead>
+                <tr>
+                  <th>
+                    Bucket
+                  </th>
+                  <th>
+                    Count
+                  </th>
+                  <th>
+                    Errors
+                  </th>
+                  <th>
+                    Avg
+                  </th>
+                  <th>
+                    Min
+                  </th>
+                  <th>
+                    Max
+                  </th>
+                  <th>
+                    P50
+                  </th>
+                  <th>
+                    P95
+                  </th>
+                  <th>
+                    P99
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!requestsView.summary || !requestsView.summary.buckets || requestsView.summary.buckets.length === 0">
+                  <td colspan="9">
+                    No request data in this range.
+                  </td>
+                </tr>
+                <tr v-for="b in (requestsView.summary && requestsView.summary.buckets ? requestsView.summary.buckets : [])" :key="b.ts">
+                  <td v-text="requestsView.formatBucket(b.ts, requestsView.summary.group)">
+                  </td>
+                  <td v-text="requestsView.formatCount(b.count)">
+                  </td>
+                  <td v-text="requestsView.formatCount(b.err_count)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.avg)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.min)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.max)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.p50)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.p95)">
+                  </td>
+                  <td v-text="requestsView.formatMs(b.p99)">
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="grid" style="margin-top:1rem;">
+              <div>
+                <h5>
+                  Top Routes
+                </h5>
+                <table class="striped" style="font-size:0.85rem;">
+                  <thead>
+                    <tr>
+                      <th>
+                        Method
+                      </th>
+                      <th>
+                        Route
+                      </th>
+                      <th>
+                        Count
+                      </th>
+                      <th>
+                        Errors
+                      </th>
+                      <th>
+                        P95
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-if="requestsView.routes.length === 0">
+                      <td colspan="5">
+                        No routes in this range.
+                      </td>
+                    </tr>
+                    <tr v-for="r in requestsView.routes" :key="r.method + ' ' + r.route">
+                      <td v-text="r.method">
+                      </td>
+                      <td v-text="r.route">
+                      </td>
+                      <td v-text="requestsView.formatCount(r.count)">
+                      </td>
+                      <td v-text="requestsView.formatCount(r.err_count)">
+                      </td>
+                      <td v-text="requestsView.formatMs(r.p95)">
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div>
+                <h5>
+                  Client Families
+                </h5>
+                <table class="striped" style="font-size:0.85rem;">
+                  <thead>
+                    <tr>
+                      <th>
+                        Family
+                      </th>
+                      <th>
+                        Count
+                      </th>
+                      <th>
+                        Errors
+                      </th>
+                      <th>
+                        Avg
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-if="requestsView.families.length === 0">
+                      <td colspan="4">
+                        No client data in this range.
+                      </td>
+                    </tr>
+                    <tr v-for="f in requestsView.families" :key="f.family">
+                      <td v-text="f.family">
+                      </td>
+                      <td v-text="requestsView.formatCount(f.count)">
+                      </td>
+                      <td v-text="requestsView.formatCount(f.err_count)">
+                      </td>
+                      <td v-text="requestsView.formatMs(f.avg)">
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </article>
+        </section>
         <section v-if="store.route === 'alerts'" @vue:mounted="alertsView.mounted()" @vue:unmounted="alertsView.unmounted()">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;">
             <h2 style="margin:0;">
@@ -2369,6 +2580,112 @@ v-text="ctxEntry.level.toUpperCase()">
               </div>
             </div>
           </article>
+          <article style="margin-top: 1.5rem;">
+            <header style="display:flex; justify-content:space-between; align-items:center;">
+              <h4 style="margin-bottom:0;">
+                Ingest Keys
+              </h4>
+              <button class="outline secondary" style="padding:0.25rem 0.6rem; font-size:0.8rem; margin:0;" @click="settingsView.fetchIngestKeys()">
+                Refresh Keys
+              </button>
+            </header>
+            <p>
+              API keys authenticate <code>POST /api/v1/ingest/requests</code>. The full key is shown once at creation and only its hash is stored.
+            </p>
+            <div v-if="settingsView.createdKey" style="border:1px solid var(--pico-muted-border-color); padding:0.75rem; border-radius:4px; margin-bottom:1rem;">
+              <strong>
+                Copy this key now. It will not be shown again.
+              </strong>
+              <div style="display:flex; gap:0.5rem; align-items:center; margin-top:0.5rem; flex-wrap:wrap;">
+                <code v-text="settingsView.createdKey" style="word-break:break-all;">
+                </code>
+                <button type="button" class="outline secondary btn-micro" @click="settingsView.dismissCreatedKey()">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            <form @submit.prevent="settingsView.createIngestKey()" style="margin-bottom:1rem;">
+              <div class="grid">
+                <label>
+                  <span>
+                    Key Name
+                  </span>
+                  <input type="text" v-model="settingsView.newKeyName" maxlength="128" placeholder="checkout ci" required>
+                </label>
+                <label>
+                  <span>
+                    Source Binding (optional)
+                  </span>
+                  <input type="text" v-model="settingsView.newKeySource" maxlength="128" placeholder="checkout">
+                </label>
+              </div>
+              <p v-if="settingsView.keyError" style="color:#dc2626;" v-text="settingsView.keyError">
+              </p>
+              <div class="settings-actions">
+                <button type="submit" :aria-busy="settingsView.keyCreating" style="margin:0;">
+                  Create Key
+                </button>
+              </div>
+            </form>
+            <table class="striped" style="font-size:0.85rem;">
+              <thead>
+                <tr>
+                  <th>
+                    Name
+                  </th>
+                  <th>
+                    Source
+                  </th>
+                  <th>
+                    Created
+                  </th>
+                  <th>
+                    Last Used
+                  </th>
+                  <th>
+                    Status
+                  </th>
+                  <th>
+                    Action
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="settingsView.ingestKeysLoading && settingsView.ingestKeys.length === 0">
+                  <td colspan="6">
+                    Loading...
+                  </td>
+                </tr>
+                <tr v-else-if="settingsView.ingestKeys.length === 0">
+                  <td colspan="6">
+                    No ingest keys yet.
+                  </td>
+                </tr>
+                <tr v-for="k in settingsView.ingestKeys" :key="k.id">
+                  <td v-text="k.name">
+                  </td>
+                  <td v-text="k.source || 'Any source'">
+                  </td>
+                  <td v-text="settingsView.formatUnixTime(k.created_at)">
+                  </td>
+                  <td v-text="k.last_used_at ? settingsView.formatUnixTime(k.last_used_at) : 'Never'">
+                  </td>
+                  <td>
+                    <span class="badge" :class="k.revoked_at ? 'badge-muted' : 'badge-success'" v-text="k.revoked_at ? 'Revoked' : 'Active'">
+                    </span>
+                  </td>
+                  <td>
+                    <button v-if="!k.revoked_at" type="button" class="outline secondary btn-micro" @click="settingsView.revokeIngestKey(k.id)">
+                      Revoke
+                    </button>
+                    <span v-else>
+                      --
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </article>
           <article style="margin-top: 1.5rem;" v-if="settingsView.sections.length">
             <header>
               <h4 style="margin-bottom:0;">
@@ -2384,6 +2701,9 @@ v-text="ctxEntry.level.toUpperCase()">
                 <span v-text="sec.title"></span>
                 <span class="badge badge-muted" v-text="sec.source"></span>
               </h5>
+              <p v-if="sec.key === 'ingest'" style="color:var(--pico-muted-color); margin-bottom:0.5rem;">
+                <code>retention.daily</code> is the purge horizon of the long-term summary (daily rollups). Raw and hourly retention keep shorter, more detailed horizons.
+              </p>
               <form @submit.prevent="settingsView.saveSection(sec.key)">
                 <div class="grid">
                   <label v-for="f in sec.fields" :key="f.path">

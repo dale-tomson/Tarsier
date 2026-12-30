@@ -1,6 +1,6 @@
 (function() {
 'use strict';
-const VALID_ROUTES = ['overview', 'host', 'containers', 'container-detail', 'logs', 'alerts', 'settings'];
+const VALID_ROUTES = ['overview', 'host', 'containers', 'container-detail', 'logs', 'requests', 'alerts', 'settings'];
 const savedTheme = localStorage.getItem('tarsier-theme') || 'auto';
 applyTheme(savedTheme);
 function applyTheme(theme) {
@@ -92,6 +92,9 @@ window.containersView.startRefreshTimer();
 if (window.alertsView && window.alertsView.startTimer) {
 window.alertsView.startTimer();
 }
+if (window.requestsView && window.requestsView.startTimer) {
+window.requestsView.startTimer();
+}
 },
 dailySummary: null,
 authenticated: false,
@@ -102,6 +105,7 @@ if (window.hostView && window.hostView.stopRefreshTimer) window.hostView.stopRef
 if (window.containersView && window.containersView.stopRefreshTimer) window.containersView.stopRefreshTimer();
 if (window.logsView && window.logsView.stopPolling) window.logsView.stopPolling();
 if (window.alertsView && window.alertsView.stopTimer) window.alertsView.stopTimer();
+if (window.requestsView && window.requestsView.stopTimer) window.requestsView.stopTimer();
 },
 get truncatedUser() {
 const u = this.user || '';
@@ -348,6 +352,8 @@ const logsView = window.PetiteVue.reactive(window.LogsController ? window.LogsCo
 window.logsView = logsView;
 const alertsView = window.PetiteVue.reactive(window.AlertsController ? window.AlertsController(store) : {});
 window.alertsView = alertsView;
+const requestsView = window.PetiteVue.reactive(window.RequestsController ? window.RequestsController(store) : {});
+window.requestsView = requestsView;
 const settingsView = window.PetiteVue.reactive(window.SettingsController ? window.SettingsController(store) : {});
 window.settingsView = settingsView;
 window.PetiteVue.createApp({
@@ -356,6 +362,7 @@ hostView,
 containersView,
 logsView,
 alertsView,
+requestsView,
 settingsView,
 overviewChart: window.ChartPanel ? window.ChartPanel('overview-chart') : {}
 }).mount();
@@ -372,6 +379,9 @@ logsView.pollLatest();
 }
 if (store.route === 'alerts' || store.route === 'overview') {
 alertsView.fetchActive();
+}
+if (store.route === 'requests') {
+requestsView.refresh();
 }
 }
 });
