@@ -19,6 +19,7 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
 	"github.com/dale-tomson/Tarsier/internal/docker"
+	"github.com/dale-tomson/Tarsier/internal/ingest"
 	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/metrics"
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -58,6 +59,27 @@ func bootstrapStorage(ctx context.Context, cfg *config.Config) (*db.Store, func(
 		}
 	}
 	return store, cleanupFn, nil
+}
+
+// bootstrapIngest opens the request spool when request ingest is enabled.
+func bootstrapIngest(cfg *config.Config) (*ingest.Spool, func(), error) {
+	if cfg == nil || cfg.Ingest.Enabled == nil || !*cfg.Ingest.Enabled {
+		return nil, func() {}, nil
+	}
+	spool, err := ingest.OpenSpool(ingest.SpoolConfig{
+		Dir:             filepath.Join(cfg.Storage.Path, "ingest"),
+		SegmentMaxBytes: cfg.Ingest.SegmentMaxBytes,
+		MaxSpoolBytes:   cfg.Ingest.MaxSpoolBytes,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to initialize ingest spool: %w", err)
+	}
+	cleanupFn := func() {
+		if err := spool.Close(); err != nil {
+			log.Printf("Error closing ingest spool: %v", err)
+		}
+	}
+	return spool, cleanupFn, nil
 }
 
 // bootstrapAuth initializes single-admin authentication, session store, and rate limiter.
@@ -535,6 +557,7 @@ type serverParams struct {
 	ingestor            *metrics.Ingestor
 	rollup              *metrics.RollupEngine
 	dockerConnectedFunc func() bool
+	ingestSpool         *ingest.Spool
 	tailCache           *logs.TailCache
 	logEngine           *logs.LogQueryEngine
 	auth                *auth.Authenticator
@@ -571,6 +594,7 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		SettingsStore:   p.settingsStore,
 		ConfigDB:        p.store.Config,
 		MetricsDB:       p.store.Metrics,
+		IngestSpool:     p.ingestSpool,
 		HotCache:        p.ingestor.Cache(),
 		Rollup:          p.rollup,
 		DockerConnected: p.dockerConnectedFunc,

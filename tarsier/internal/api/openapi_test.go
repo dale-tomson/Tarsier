@@ -63,6 +63,9 @@ func TestOpenAPISpecValidation(t *testing.T) {
 		"/api/v1/system/cleanup/preview",
 		"/api/v1/settings",
 		"/api/v1/settings/{section}",
+		"/api/v1/ingest/requests",
+		"/api/v1/ingest/keys",
+		"/api/v1/ingest/keys/{id}",
 	}
 
 	for _, ep := range requiredEndpoints {

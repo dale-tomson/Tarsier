@@ -21,6 +21,7 @@ import (
 	"github.com/dale-tomson/Tarsier/internal/cleanup"
 	"github.com/dale-tomson/Tarsier/internal/config"
 	"github.com/dale-tomson/Tarsier/internal/db"
+	"github.com/dale-tomson/Tarsier/internal/ingest"
 	"github.com/dale-tomson/Tarsier/internal/logs"
 	"github.com/dale-tomson/Tarsier/internal/metrics"
 	"github.com/dale-tomson/Tarsier/internal/model"
@@ -33,6 +34,7 @@ type ServerConfig struct {
 	SettingsStore   *config.SettingsStore
 	ConfigDB        *db.Handle
 	MetricsDB       *db.Handle
+	IngestSpool     *ingest.Spool
 	HotCache        *metrics.HotCache
 	Rollup          *metrics.RollupEngine
 	LogEngine       *logs.LogQueryEngine
@@ -110,6 +112,9 @@ type Server struct {
 	auth                  *auth.Authenticator
 	sessions              *auth.SessionStore
 	limiter               *auth.RateLimiter
+	trustedProxies        []*net.IPNet
+	ingestHandler         *ingest.Handler
+	ingestKeys            *ingest.KeyStore
 	dockerConnectedFunc   func() bool
 	ruleStore             *alert.RuleStore
 	ruleCache             *alert.RuleCache
@@ -153,12 +158,12 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		version = "dev"
 	}
 
+	trustedProxies, err := auth.ParseTrustedProxies(sc.Config.Server.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("parse trusted proxies: %w", err)
+	}
 	var authHandlers *auth.Handlers
 	if sc.Auth != nil && sc.Sessions != nil && sc.Limiter != nil {
-		trustedProxies, err := auth.ParseTrustedProxies(sc.Config.Server.TrustedProxies)
-		if err != nil {
-			return nil, fmt.Errorf("parse trusted proxies: %w", err)
-		}
 		authHandlers = auth.NewHandlers(sc.Auth, sc.Sessions, sc.Limiter, sc.Config.Server.BaseURL, trustedProxies)
 	}
 
@@ -167,6 +172,10 @@ func NewServer(sc ServerConfig) (*Server, error) {
 	clock := sc.Clock
 	if clock == nil {
 		clock = defaultServerClock{}
+	}
+	var ingestKeys *ingest.KeyStore
+	if sc.ConfigDB != nil {
+		ingestKeys = ingest.NewKeyStore(sc.ConfigDB, clock.Now)
 	}
 	settingsStore := sc.SettingsStore
 	if settingsStore == nil && sc.ConfigDB != nil {
@@ -188,6 +197,8 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		auth:                sc.Auth,
 		sessions:            sc.Sessions,
 		limiter:             sc.Limiter,
+		trustedProxies:      trustedProxies,
+		ingestKeys:          ingestKeys,
 		dockerConnectedFunc: sc.DockerConnected,
 		ruleStore:           sc.RuleStore,
 		ruleCache:           sc.RuleCache,
@@ -208,8 +219,41 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		startTime:           time.Now(),
 	}
 
+	if ingestKeys != nil {
+		s.ingestHandler = &ingest.Handler{
+			Spool:          sc.IngestSpool,
+			Keys:           ingestKeys,
+			Limiter:        sc.Limiter,
+			TrustedProxies: trustedProxies,
+			Enabled:        func() bool { return ingestEnabled(s.getCfg()) },
+			SampleRate: func() float64 {
+				cfg := s.getCfg()
+				if cfg == nil || cfg.Ingest.SampleRate <= 0 {
+					return 1
+				}
+				return cfg.Ingest.SampleRate
+			},
+			RawRetention: func() time.Duration {
+				cfg := s.getCfg()
+				if cfg == nil {
+					return 0
+				}
+				d, err := config.ParseDuration(cfg.Ingest.Retention.Raw)
+				if err != nil {
+					return 0
+				}
+				return d
+			},
+			Now: clock.Now,
+		}
+	}
+
 	s.setupRoutes()
 	return s, nil
+}
+
+func ingestEnabled(cfg *config.Config) bool {
+	return cfg != nil && cfg.Ingest.Enabled != nil && *cfg.Ingest.Enabled
 }
 
 func (s *Server) getCfg() *config.Config {
@@ -258,6 +302,9 @@ func (s *Server) setupRoutes() {
 
 	// API Routes (/api/v1)
 	r.Route("/api/v1", func(api chi.Router) {
+		// Machine-to-machine request ingest uses its own bearer API key auth.
+		api.Post("/ingest/requests", s.handleIngestRequests)
+
 		if s.authHandlers != nil {
 			// Login is public but bounded by IP rate limiting
 			api.Post("/auth/login", s.authHandlers.LoginHandler)
@@ -314,6 +361,11 @@ func (s *Server) setupRoutes() {
 				authGroup.Get("/settings/{section}", s.handleSettingsGet)
 				authGroup.Put("/settings/{section}", s.handleSettingsPut)
 				authGroup.Delete("/settings/{section}", s.handleSettingsDelete)
+
+				// Ingest API keys (session auth only)
+				authGroup.Post("/ingest/keys", s.handleCreateIngestKey)
+				authGroup.Get("/ingest/keys", s.handleListIngestKeys)
+				authGroup.Delete("/ingest/keys/{id}", s.handleRevokeIngestKey)
 			})
 		}
 	})
@@ -422,6 +474,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	auth.WriteJSON(w, http.StatusOK, map[string]string{
 		"status": "ok",
 	})
+}
+
+func (s *Server) handleIngestRequests(w http.ResponseWriter, r *http.Request) {
+	if s.ingestHandler == nil {
+		auth.WriteJSONError(w, http.StatusNotFound, "ingest_disabled", "request ingest is disabled")
+		return
+	}
+	s.ingestHandler.ServeHTTP(w, r)
 }
 
 func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
@@ -612,10 +672,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.RLock()
 	srv := s.httpServer
 	s.mu.RUnlock()
+	var err error
 	if srv != nil {
-		return srv.Shutdown(ctx)
+		err = srv.Shutdown(ctx)
 	}
-	return nil
+	if s.ingestKeys != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.ingestKeys.FlushLastUsed(flushCtx)
+		cancel()
+	}
+	return err
 }
 
 func maxBytesMiddleware(limit int64) func(http.Handler) http.Handler {

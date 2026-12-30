@@ -1140,12 +1140,176 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /api/v1/ingest/requests:
+    post:
+      summary: Ingest request events
+      description: |
+        Accepts validated request events as an `application/x-ndjson` stream (one JSON object per line)
+        or a JSON array (`application/json`, maximum 500 records, 1 MiB body limit).
+        Requires an ingest API key; session cookies are not accepted.
+      tags:
+        - Request Ingest
+      security:
+        - ingestKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-ndjson:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/IngestRecord"
+                - type: array
+                  maxItems: 500
+                  items:
+                    $ref: "#/components/schemas/IngestRecord"
+          application/json:
+            schema:
+              type: array
+              maxItems: 500
+              items:
+                $ref: "#/components/schemas/IngestRecord"
+      responses:
+        "202":
+          description: Batch processed; contains per-record rejection counts and up to 10 errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestResponse"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          description: API key is bound to a different source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "413":
+          description: Body exceeds 1 MiB or batch contains more than 500 records
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported Content-Type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Too many failed key authentication attempts from this IP
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Ingest spool is full or unavailable
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (present when spool is full)
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/ingest/keys:
+    get:
+      summary: List ingest API keys
+      description: Returns key metadata without secrets or hashes.
+      tags:
+        - Request Ingest
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Ingest API keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/IngestKey"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      summary: Create an ingest API key
+      description: Creates a key and returns the full secret once. Only its SHA-256 hash is stored.
+      tags:
+        - Request Ingest
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateIngestKeyRequest"
+      responses:
+        "201":
+          description: Key created; store the returned key now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateIngestKeyResponse"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "409":
+          description: Maximum of 50 active keys reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /api/v1/ingest/keys/{id}:
+    delete:
+      summary: Revoke an ingest API key
+      description: Sets `revoked_at`; revoked keys are rejected by the ingest endpoint.
+      tags:
+        - Request Ingest
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: Ab12Cd34
+      responses:
+        "200":
+          description: Key revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
 components:
   securitySchemes:
     cookieAuth:
       type: apiKey
       in: cookie
       name: tarsier_session
+    ingestKeyAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: tsr_<id>_<32 random chars>
 
   responses:
     ErrorBadRequest:
@@ -1965,3 +2129,149 @@ components:
         estimated_lines_count:
           type: integer
           example: 1420
+
+    IngestRecord:
+      type: object
+      required:
+        - source
+        - method
+        - path
+        - status
+        - duration_ms
+      properties:
+        ts:
+          type: integer
+          description: Unix seconds; defaults to the server time when omitted or zero
+          example: 1798622400
+        source:
+          type: string
+          maxLength: 128
+          example: checkout
+        method:
+          type: string
+          example: GET
+        path:
+          type: string
+          maxLength: 512
+          description: Query string is stripped before storage
+          example: /users/123
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+          example: 200
+        duration_ms:
+          type: integer
+          minimum: 0
+          example: 12
+        ip:
+          type: string
+          description: Parsed and normalized with netip; stored only in raw rows
+          example: 203.0.113.5
+        user_agent:
+          type: string
+          maxLength: 256
+          example: curl/8.4.0
+
+    IngestResponse:
+      type: object
+      required:
+        - accepted
+        - rejected
+        - sampled_out
+        - errors
+      properties:
+        accepted:
+          type: integer
+          example: 12
+        rejected:
+          type: integer
+          example: 1
+        sampled_out:
+          type: integer
+          example: 0
+        errors:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+          example: ["record 3: status 999 outside 100-599"]
+
+    IngestKey:
+      type: object
+      required:
+        - id
+        - name
+        - source
+        - created_at
+        - last_used_at
+        - revoked_at
+      properties:
+        id:
+          type: string
+          description: 8-character public key id
+          example: Ab12Cd34
+        name:
+          type: string
+          example: checkout ci
+        source:
+          type: string
+          description: Optional source binding; empty allows any source
+          example: checkout
+        created_at:
+          type: integer
+          example: 1798622400
+        last_used_at:
+          type: integer
+          example: 1798623000
+        revoked_at:
+          type: integer
+          example: 0
+
+    CreateIngestKeyRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          example: checkout ci
+        source:
+          type: string
+          maxLength: 128
+          example: checkout
+
+    CreateIngestKeyResponse:
+      type: object
+      required:
+        - id
+        - name
+        - source
+        - created_at
+        - last_used_at
+        - revoked_at
+        - key
+      properties:
+        id:
+          type: string
+          example: Ab12Cd34
+        name:
+          type: string
+          example: checkout ci
+        source:
+          type: string
+          example: checkout
+        created_at:
+          type: integer
+          example: 1798622400
+        last_used_at:
+          type: integer
+          example: 0
+        revoked_at:
+          type: integer
+          example: 0
+        key:
+          type: string
+          description: Full secret returned once at creation
+          example: tsr_Ab12Cd34_0123456789abcdefghijklmnopqrstuv
