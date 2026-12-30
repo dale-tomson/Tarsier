@@ -1537,6 +1537,20 @@ components:
               type: integer
             metrics_max_bytes:
               type: integer
+        ingest:
+          type: object
+          description: Present when the request ingest worker is enabled.
+          properties:
+            accepted:
+              type: integer
+            rejected_full:
+              type: integer
+            poison:
+              type: integer
+            rows_written:
+              type: integer
+            lag_bytes:
+              type: integer
         update:
           $ref: "#/components/schemas/UpdateStatus"
 

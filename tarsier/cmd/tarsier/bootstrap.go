@@ -61,10 +61,10 @@ func bootstrapStorage(ctx context.Context, cfg *config.Config) (*db.Store, func(
 	return store, cleanupFn, nil
 }
 
-// bootstrapIngest opens the request spool when request ingest is enabled.
-func bootstrapIngest(cfg *config.Config) (*ingest.Spool, func(), error) {
+// bootstrapIngest opens the request spool and starts its drain worker when request ingest is enabled.
+func bootstrapIngest(ctx context.Context, cfg *config.Config, store *db.Store) (*ingest.Spool, *ingest.Worker, func(), error) {
 	if cfg == nil || cfg.Ingest.Enabled == nil || !*cfg.Ingest.Enabled {
-		return nil, func() {}, nil
+		return nil, nil, func() {}, nil
 	}
 	spool, err := ingest.OpenSpool(ingest.SpoolConfig{
 		Dir:             filepath.Join(cfg.Storage.Path, "ingest"),
@@ -72,14 +72,38 @@ func bootstrapIngest(cfg *config.Config) (*ingest.Spool, func(), error) {
 		MaxSpoolBytes:   cfg.Ingest.MaxSpoolBytes,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to initialize ingest spool: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to initialize ingest spool: %w", err)
 	}
+	worker, err := ingest.NewWorker(ctx, ingest.WorkerConfig{
+		Spool:      spool,
+		MetricsDB:  store.Metrics,
+		MaxRawRows: cfg.Ingest.MaxRawRows,
+		MaxRoutes:  cfg.Ingest.MaxRoutes,
+	})
+	if err != nil {
+		_ = spool.Close()
+		return nil, nil, nil, fmt.Errorf("failed to initialize ingest worker: %w", err)
+	}
+
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(workerCtx)
+	}()
+
 	cleanupFn := func() {
+		cancelWorker()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			log.Printf("Warning: timed out waiting for ingest worker shutdown")
+		}
 		if err := spool.Close(); err != nil {
 			log.Printf("Error closing ingest spool: %v", err)
 		}
 	}
-	return spool, cleanupFn, nil
+	return spool, worker, cleanupFn, nil
 }
 
 // bootstrapAuth initializes single-admin authentication, session store, and rate limiter.
@@ -558,6 +582,7 @@ type serverParams struct {
 	rollup              *metrics.RollupEngine
 	dockerConnectedFunc func() bool
 	ingestSpool         *ingest.Spool
+	ingestWorker        *ingest.Worker
 	tailCache           *logs.TailCache
 	logEngine           *logs.LogQueryEngine
 	auth                *auth.Authenticator
@@ -595,6 +620,7 @@ func bootstrapServer(p serverParams) (*api.Server, error) {
 		ConfigDB:        p.store.Config,
 		MetricsDB:       p.store.Metrics,
 		IngestSpool:     p.ingestSpool,
+		IngestWorker:    p.ingestWorker,
 		HotCache:        p.ingestor.Cache(),
 		Rollup:          p.rollup,
 		DockerConnected: p.dockerConnectedFunc,

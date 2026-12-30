@@ -35,6 +35,7 @@ type ServerConfig struct {
 	ConfigDB        *db.Handle
 	MetricsDB       *db.Handle
 	IngestSpool     *ingest.Spool
+	IngestWorker    *ingest.Worker
 	HotCache        *metrics.HotCache
 	Rollup          *metrics.RollupEngine
 	LogEngine       *logs.LogQueryEngine
@@ -79,6 +80,7 @@ type SystemHealthResponse struct {
 	Update              *update.Status         `json:"update,omitempty"`
 	Storage             *StorageHealth         `json:"storage,omitempty"`
 	CleanupWarning      *CleanupWarningStatus  `json:"cleanup_warning,omitempty"`
+	Ingest              *ingest.WorkerStats    `json:"ingest,omitempty"`
 	LogEvaluatorDropped uint64                 `json:"log_evaluator_dropped"`
 }
 
@@ -115,6 +117,7 @@ type Server struct {
 	trustedProxies        []*net.IPNet
 	ingestHandler         *ingest.Handler
 	ingestKeys            *ingest.KeyStore
+	ingestWorker          *ingest.Worker
 	dockerConnectedFunc   func() bool
 	ruleStore             *alert.RuleStore
 	ruleCache             *alert.RuleCache
@@ -199,6 +202,7 @@ func NewServer(sc ServerConfig) (*Server, error) {
 		limiter:             sc.Limiter,
 		trustedProxies:      trustedProxies,
 		ingestKeys:          ingestKeys,
+		ingestWorker:        sc.IngestWorker,
 		dockerConnectedFunc: sc.DockerConnected,
 		ruleStore:           sc.RuleStore,
 		ruleCache:           sc.RuleCache,
@@ -532,6 +536,10 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.logDroppedFunc != nil {
 		resp.LogEvaluatorDropped = s.logDroppedFunc()
+	}
+	if s.ingestWorker != nil {
+		stats := s.ingestWorker.Stats()
+		resp.Ingest = &stats
 	}
 	if s.updateChecker != nil && updateCheckEnabled(s.getCfg()) {
 		st := s.updateChecker.Status()
