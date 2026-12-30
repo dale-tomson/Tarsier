@@ -452,12 +452,6 @@ func (d *Dispatcher) rescheduleOutboxBestEffort(outboxID int64, attempts int, ev
 	}
 }
 
-func (d *Dispatcher) markInflight(id int64) {
-	d.mu.Lock()
-	d.inflight[id] = struct{}{}
-	d.mu.Unlock()
-}
-
 func (d *Dispatcher) clearInflight(id int64) {
 	d.mu.Lock()
 	delete(d.inflight, id)
@@ -482,7 +476,9 @@ func (d *Dispatcher) finishOutbox(outboxID, eventID int64, channel string, attem
 	if outboxID <= 0 || d.store == nil || d.store.Config == nil {
 		return
 	}
-	d.clearInflight(outboxID)
+	// Keep the row marked inflight until the outbox write completes so the retry
+	// loop cannot claim it while it is still being delivered.
+	defer d.clearInflight(outboxID)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -584,22 +580,32 @@ func (d *Dispatcher) Dispatch(channels []string, n Notification) {
 		name     string
 		outboxID int64
 	}
+	// Enqueue and mark inflight under the dispatcher lock so the outbox retry
+	// loop cannot claim rows that are about to be delivered by this dispatch.
 	jobs := make([]targetJob, 0, len(names))
-	for _, name := range names {
-		var outboxID int64
-		if d.store != nil && d.store.Config != nil {
-			enqCtx, enqCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			id, err := enqueueOutbox(enqCtx, d.store.Config, n.EventID, name, n)
-			enqCancel()
-			if err != nil {
-				log.Printf("[alert] failed to persist notification to outbox: %v", err)
-			} else {
-				outboxID = id
-				d.markInflight(id)
+	d.mu.Lock()
+	if !d.closed {
+		for _, name := range names {
+			var outboxID int64
+			if d.store != nil && d.store.Config != nil {
+				enqCtx, enqCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				id, err := enqueueOutbox(enqCtx, d.store.Config, n.EventID, name, n)
+				enqCancel()
+				if err != nil {
+					log.Printf("[alert] failed to persist notification to outbox: %v", err)
+				} else {
+					outboxID = id
+					d.inflight[id] = struct{}{}
+				}
 			}
+			jobs = append(jobs, targetJob{name: name, outboxID: outboxID})
 		}
-		jobs = append(jobs, targetJob{name: name, outboxID: outboxID})
+	} else {
+		for _, name := range names {
+			jobs = append(jobs, targetJob{name: name})
+		}
 	}
+	d.mu.Unlock()
 
 	var tracker *deliveryTracker
 	if n.EventID > 0 && d.store != nil {
