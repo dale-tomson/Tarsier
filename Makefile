@@ -13,7 +13,7 @@ LDFLAGS = -s -w \
 
 IMAGE_NAME ?= ghcr.io/dale-tomson/tarsier:$(VERSION)
 
-.PHONY: all build build-all test test-cover test-leaks clean docker-build screenshots
+.PHONY: all build build-all test test-cover test-leaks clean docker-build screenshots hooks
 
 all: test build
 
@@ -38,6 +38,9 @@ test-leaks:
 
 docker-build:
 	docker buildx build --platform linux/amd64,linux/arm64 -t $(IMAGE_NAME) .
+
+hooks:
+	git config core.hooksPath .githooks
 
 screenshots:
 	./scripts/screenshots/run.sh

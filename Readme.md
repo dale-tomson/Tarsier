@@ -153,6 +153,9 @@ Full operational and developer documentation is maintained in the [GitHub Wiki](
 git clone https://github.com/dale-tomson/Tarsier.git
 cd Tarsier
 
+# Install pre-push hook (runs lints and tests in an ephemeral Docker container)
+make hooks
+
 # Run test suite with race detector
 make test
 
