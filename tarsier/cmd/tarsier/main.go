@@ -100,6 +100,12 @@ func main() {
 	log.Printf("Storage directory: %s (logs cap: %s, metrics cap: %s)",
 		sanitized.Storage.Path, sanitized.Storage.LogsMaxSize, sanitized.Storage.MetricsMaxSize)
 
+	ingestSpool, closeIngest, err := bootstrapIngest(cfg)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
+	defer closeIngest()
+
 	authenticator, sessions, limiter, err := bootstrapAuth(cfg, store)
 	if err != nil {
 		log.Fatalf("Fatal: %v", err)
@@ -141,6 +147,7 @@ func main() {
 		ingestor:            ingestor,
 		rollup:              rollup,
 		dockerConnectedFunc: collectors.dockerConnectedFunc,
+		ingestSpool:         ingestSpool,
 		tailCache:           logsSubsystem.tailCache,
 		logEngine:           logsSubsystem.logEngine,
 		auth:                authenticator,

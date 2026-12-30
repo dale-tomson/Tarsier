@@ -133,6 +133,16 @@ var ConfigSchemaDDL = []string{
 		expires INTEGER NOT NULL
 	);`,
 
+	`CREATE TABLE IF NOT EXISTS api_key (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		hash BLOB NOT NULL,
+		source TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		revoked_at INTEGER NOT NULL DEFAULT 0
+	) WITHOUT ROWID;`,
+
 	`CREATE TABLE IF NOT EXISTS kv (
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
