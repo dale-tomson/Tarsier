@@ -47,6 +47,7 @@ func TestOpenAPISpecValidation(t *testing.T) {
 		"/api/v1/sources",
 		"/api/v1/logs",
 		"/api/v1/logs/context",
+		"/api/v1/alerts/channels",
 		"/api/v1/alerts/active",
 		"/api/v1/alerts/rules",
 		"/api/v1/alerts/rules/{id}",
