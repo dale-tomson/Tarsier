@@ -39,9 +39,9 @@ Updating status example:
 ```json
 {
   "update": {
-    "current": "v0.5.5",
-    "latest": "v0.6.0",
-    "url": "https://github.com/dale-tomson/Tarsier/releases/tag/v0.6.0",
+    "current": "v0.5.7",
+    "latest": "v0.5.8",
+    "url": "https://github.com/dale-tomson/Tarsier/releases/tag/v0.5.8",
     "update_available": true,
     "checked_at": "2026-12-31T03:00:00Z",
     "error": ""

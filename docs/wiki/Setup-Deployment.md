@@ -89,7 +89,7 @@ The standalone installer downloads the bundle into a target directory, creates a
 curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash
 ```
 
-Pass arguments after `--`, for example `-v v0.5.5 -d /opt/tarsier --start`.
+Pass arguments after `--`, for example `-v v0.5.7 -d /opt/tarsier --start`.
 
 ---
 

@@ -3,7 +3,7 @@
 This directory contains the official **OpenAPI 3.1.0** specification for the Tarsier REST API:
 
 - File: [`openapi.yaml`](openapi.yaml)
-- Spec version: `0.6.0-dev` (current `main`, including request telemetry features after `v0.5.5`)
+- Spec version: `0.5.7` (latest release)
 - Base Path: `/api/v1`
 - Operations: 48 across 42 paths (including `/healthz`)
 

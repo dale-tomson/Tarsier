@@ -1,10 +1,10 @@
 # Release Notes from v0.3.3
 
-This page summarizes behavior added or fixed after release `v0.3.3` through `v0.5.5`, current `main`, and unreleased work on the request query branch. It focuses on what changed for operators. For full commit history, see the repository log.
+This page summarizes behavior added or fixed after release `v0.3.3` through the latest release `v0.5.7` on `main`. It focuses on what changed for operators. For full commit history, see the repository log.
 
 ---
 
-## Unreleased after v0.5.5
+## v0.5.7 (2026-12-30)
 
 ### Request query API, Requests UI, and request documentation
 
@@ -12,7 +12,7 @@ This page summarizes behavior added or fixed after release `v0.3.3` through `v0.
 - Added the Requests page with source and time-range selection, summary buckets, latency percentiles, top routes, and client family totals.
 - Added bounded query limits for bucket count, time span, row scan count, and result size.
 - Documented request telemetry, ingest, analytics, privacy, and retention.
-- The reworked wiki in this directory reflects the current branch.
+- Reworked the wiki into focused feature, API, setup, and operations pages.
 
 ### Request rollups and tiered retention
 

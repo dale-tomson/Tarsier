@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/ins
 The installer downloads the deployment bundle, creates a session secret, prepares `.env` and `tarsier.yaml`, and starts the container. To pin a release or choose a directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash -s -- -v v0.5.5 -d /opt/tarsier --start
+curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash -s -- -v v0.5.7 -d /opt/tarsier --start
 ```
 
 ### Manual Compose setup
