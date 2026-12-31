@@ -4,6 +4,19 @@ set -eu
 root=$(git rev-parse --show-toplevel)
 image=${TARSIER_HOOK_GO_IMAGE:-golang:1.27}
 
+# The wiki is synced from docs/wiki on pushes to main. Require the latest
+# release to be present in the wiki release notes before pushing any branch.
+release_notes="$root/docs/wiki/Release-Notes.md"
+if [ ! -f "$release_notes" ]; then
+	echo "pre-push: missing docs/wiki/Release-Notes.md" >&2
+	exit 1
+fi
+latest_tag=$(git -C "$root" describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+if [ -n "$latest_tag" ] && ! grep -qF "## $latest_tag" "$release_notes"; then
+	echo "pre-push: docs/wiki/Release-Notes.md is missing a section for latest release $latest_tag" >&2
+	exit 1
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
 	echo "pre-push: docker is required to run tests and lints in an ephemeral container" >&2
 	echo "pre-push: install Docker or bypass with git push --no-verify" >&2

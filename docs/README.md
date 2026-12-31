@@ -3,8 +3,11 @@
 This directory contains the official **OpenAPI 3.1.0** specification for the Tarsier REST API:
 
 - File: [`openapi.yaml`](openapi.yaml)
-- Version: 0.1.1
+- Spec version: `0.5.7` (latest release)
 - Base Path: `/api/v1`
+- Operations: 48 across 42 paths (including `/healthz`)
+
+The specification is canonical for request and response schemas. The GitHub Wiki API pages cover workflows, limits, and examples, and link back to `openapi.yaml` instead of duplicating schemas.
 
 ---
 
@@ -29,7 +32,7 @@ This directory contains the official **OpenAPI 3.1.0** specification for the Tar
 1. Open Insomnia.
 2. Click **Import** > **File**.
 3. Select `docs/openapi.yaml`.
-4. Insomnia will generate a document and collection with all 34 REST endpoints.
+4. Insomnia will generate a document and collection with all 48 REST operations.
 
 ---
 
@@ -51,7 +54,9 @@ Install the **OpenAPI (Swagger) Editor** or **Redocly** extension:
 
 ## Authentication Notes
 
-All endpoints under `/api/v1` (except `POST /api/v1/auth/login` and `/healthz`) require an active session.
+- `/healthz` and `POST /api/v1/auth/login` are public.
+- `POST /api/v1/ingest/requests` is the machine request-ingest endpoint and requires `Authorization: Bearer tsr_<id>_<random>`; it does **not** accept the dashboard session cookie.
+- All other endpoints under `/api/v1` require the `tarsier_session` cookie. State-changing calls are subject to CSRF checks based on `Sec-Fetch-Site`/`Origin`.
 
 1. **Authenticate**:
    ```bash
@@ -64,3 +69,5 @@ All endpoints under `/api/v1` (except `POST /api/v1/auth/login` and `/healthz`) 
    ```bash
    curl -b cookies.txt http://localhost:8080/api/v1/system/health
    ```
+
+See the Wiki API pages for endpoint-by-endpoint guidance and automation recipes.

@@ -1,15 +1,67 @@
 ### Tarsier Documentation
 
-* [Home & Architecture](Home)
-* [1. Quickstart & Deployment](01-Quickstart-and-Deployment)
-* [2. Configuration & Operations](02-Configuration-and-Operations)
-* [3. Host & Container Monitoring](03-Host-and-Container-Monitoring)
-* [4. Log Search & Retention](04-Log-Search-and-Retention)
-* [5. Alerting & Notifications](05-Alerting-and-Notifications)
-* [6. REST API & Automation](06-REST-API-and-Automation)
-* [7. Developer Internals & Contributing](07-Developer-Internals-and-Contributing)
-* [8. Request Ingest & Analytics](08-Request-Ingestor)
-* [Future Features](Future-Features)
+#### Introduction
+
+* [Overview](Home)
+* [Architecture & Key Concepts](Introduction-Architecture)
+* [Contributing & Testing](Developer-Contributing)
+* [Release Notes](Release-Notes)
+
+#### Walkthrough
+
+* [Guided UI Walkthrough](Walkthrough)
+
+#### Quick Install
+
+* [Quick Install](Quick-Install)
+
+#### Setup & Configuration
+
+* [Deployment Options](Setup-Deployment)
+* [Configuration Model & Reload](Setup-Configuration)
+* [Full YAML Breakdown](Setup-YAML-Reference)
+* [Full Environment Breakdown](Setup-Environment-Reference)
+
+#### Features
+
+* [Host Monitoring](Features-Host-Monitoring)
+* [Container Monitoring](Features-Container-Monitoring)
+* [Log Explorer & Search](Features-Log-Explorer)
+* [Request Telemetry](Features-Request-Telemetry)
+  * [Ingest & API Keys](Features-Request-Ingest)
+  * [Analytics & Queries](Features-Request-Analytics)
+  * [How It Works](Features-Request-Internals)
+* [Alert Rules & Evaluation](Features-Alert-Rules)
+* [Notification Channels](Features-Notification-Channels)
+* [Runtime Settings](Features-Runtime-Settings)
+* [Cleanup Reports & Dry Run](Features-Cleanup-Reports)
+* [Update Checks & Upgrades](Features-Update-Checks)
+
+#### API Endpoints
+
+* [API Overview](API-Endpoints)
+* [Authentication & Sessions](API-Auth)
+* [System & Updates](API-System)
+* [Runtime Settings](API-Settings)
+* [Host, Metrics & Containers](API-Telemetry)
+* [Logs](API-Logs)
+* [Alerts](API-Alerts)
+* [Cleanup & Reports](API-Cleanup)
+* [Request Ingest & Keys](API-Request-Ingest)
+* [Request Analytics](API-Request-Analytics)
+* [Automation Recipes](API-Recipes)
+
+#### Operations & Security
+
+* [Operational Limits](Operations-Limits)
+* [Retention & Cleanup](Operations-Retention)
+* [Privacy & Data Handling](Operations-Privacy)
+* [Security](Operations-Security)
+* [Troubleshooting](Operations-Troubleshooting)
+
+#### Roadmap
+
+* [Roadmap](Roadmap)
 
 ---
 

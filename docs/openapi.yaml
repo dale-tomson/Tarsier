@@ -4,7 +4,7 @@ info:
   description: |
     Tarsier is an ultra-lightweight, self-hosted, single-server observability engine and dashboard.
     This document describes the HTTP and JSON REST endpoints exposed under `/api/v1` and `/healthz`.
-  version: 0.1.1
+  version: 0.5.7
   license:
     name: GNU Affero General Public License v3.0
     url: https://www.gnu.org/licenses/agpl-3.0.html
@@ -82,7 +82,7 @@ paths:
   /api/v1/auth/me:
     get:
       summary: Current user info
-      description: Returns username and expiration timestamp of the authenticated session.
+      description: Returns the authenticated admin username.
       tags:
         - Authentication
       security:
@@ -136,7 +136,7 @@ paths:
   /api/v1/system/update-check:
     post:
       summary: Run update check now
-      description: Queries the latest GitHub release immediately and returns the resulting status. Rate-limited to one call per minute.
+      description: Queries the latest GitHub release immediately and returns the resulting status. Rate-limited to one call per minute. Does not download or install updates.
       tags:
         - Health & System
       security:
@@ -151,13 +151,18 @@ paths:
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "429":
-          description: Update check called within the last minute
+          description: Update check called within the last minute (`rate_limited`)
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 60
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: Update checking is disabled or unavailable
+          description: Update checking is disabled (`update_check_disabled`) or unavailable (`update_check_unavailable`)
           content:
             application/json:
               schema:
@@ -166,7 +171,10 @@ paths:
   /api/v1/system/reload:
     post:
       summary: Hot reload configuration
-      description: Reloads `tarsier.yaml` configuration and refreshes rule cache without server restart.
+      description: |
+        Re-reads `tarsier.yaml` (with stored database overrides applied), validates it, and applies live-updatable
+        settings. Startup-only changes are reported in `restart_required`. Invalid configuration returns `400 config_invalid`
+        and leaves the running configuration unchanged.
       tags:
         - Health & System
       security:
@@ -177,7 +185,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatusResponse"
+                $ref: "#/components/schemas/ReloadResponse"
+        "400":
+          description: Configuration file is invalid (`config_invalid`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -232,7 +246,10 @@ paths:
           $ref: "#/components/responses/ErrorNotFound"
     put:
       summary: Save an editable settings section
-      description: Strict JSON validation (64 KiB limit), persists to config.db, hot-reloads subsystems, and reports startup-only keys that need a restart.
+      description: |
+        Accepts the section object as the raw JSON request body (not a wrapper object). Validation is strict:
+        unknown fields, trailing data, and JSON `null` are rejected. Replaces the whole section, persists to
+        `config.db`, hot-reloads live fields, and reports startup-only keys in `restart_required`. Body limit 64 KiB.
       tags:
         - Settings
       security:
@@ -243,6 +260,7 @@ paths:
           application/json:
             schema:
               type: object
+              description: Complete replacement object for the section (shape depends on `section`).
       responses:
         "200":
           description: Saved section
@@ -251,13 +269,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/SettingsSaveResponse"
         "400":
-          $ref: "#/components/responses/ErrorBadRequest"
+          description: Malformed JSON, unknown field, or validation failure (`invalid_json` or `config_invalid`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
-          $ref: "#/components/responses/ErrorNotFound"
+          description: Unknown section (`unknown_section`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
-          description: Payload exceeds 64 KiB
+          description: Payload exceeds 64 KiB (`payload_too_large`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Settings store not configured (`settings_unavailable`)
           content:
             application/json:
               schema:
@@ -275,11 +307,21 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SettingsSaveResponse"
+                $ref: "#/components/schemas/SettingsResetResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
-          $ref: "#/components/responses/ErrorNotFound"
+          description: Unknown section (`unknown_section`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Settings store not configured (`settings_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/host/metrics:
     get:
@@ -304,22 +346,22 @@ paths:
             type: string
         - name: from
           in: query
-          required: true
-          description: Start timestamp (Unix epoch milliseconds or RFC 3339 string)
+          description: Start timestamp (Unix epoch seconds or RFC 3339); defaults to `to - 1h`
           schema:
             type: string
         - name: to
           in: query
-          required: true
-          description: End timestamp (Unix epoch milliseconds or RFC 3339 string)
+          description: End timestamp (Unix epoch seconds or RFC 3339); defaults to now and is clamped to `now + 60s`
           schema:
             type: string
         - name: step
           in: query
-          description: Rollup resolution step (`raw`, `1m`, `5m`, `1d`, or `auto`)
+          description: |
+            Rollup resolution step. `raw`/`10s` span max 24h, `1m` max 7d, `5m`/`auto` max 30d;
+            responses contain at most 10,000 points.
           schema:
             type: string
-            enum: [auto, raw, 1m, 5m, 1d]
+            enum: [auto, raw, 10s, 1m, 5m]
             default: auto
       responses:
         "200":
@@ -372,16 +414,17 @@ paths:
             default: host
         - name: days
           in: query
-          description: Number of days to include in history
+          description: Number of days to include in history (clamped to 90)
           schema:
             type: integer
             default: 14
+            maximum: 90
         - name: include_today
           in: query
           description: Whether to compute and include today's incomplete day in the output
           schema:
             type: boolean
-            default: true
+            default: false
       responses:
         "200":
           description: Daily history records
@@ -410,9 +453,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/ContainerSummary"
+                $ref: "#/components/schemas/ContainersListResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -450,7 +491,7 @@ paths:
   /api/v1/sources:
     get:
       summary: List log sources
-      description: Returns all active log sources (Docker containers and host log files) with total byte sizes and timestamps.
+      description: Returns active log sources (Docker containers and host files) with buffered line counts, last-seen timestamps, and container status when applicable.
       tags:
         - Logs
       security:
@@ -461,9 +502,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/LogSource"
+                $ref: "#/components/schemas/LogSourcesResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -486,29 +525,35 @@ paths:
             type: string
         - name: q
           in: query
-          description: Substring or regular expression pattern
+          description: Substring or regular expression pattern (max 512 bytes)
           schema:
             type: string
+            maxLength: 512
+        - name: regex
+          in: query
+          description: Treat `q` as a regular expression (case-insensitive)
+          schema:
+            type: boolean
+            default: false
         - name: level
           in: query
-          description: Log severity filter (`DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`)
+          description: Minimum severity (`0`-`5` or `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`)
           schema:
             type: string
         - name: stream
           in: query
-          description: Stream filter (`stdout`, `stderr`, or `all`)
+          description: Stream filter (`stdout`/`1` or `stderr`/`2`); omit for both
           schema:
             type: string
-            enum: [all, stdout, stderr]
-            default: all
+            enum: [stdout, stderr, "1", "2"]
         - name: from
           in: query
-          description: Earliest timestamp boundary (RFC 3339 or Unix ms)
+          description: Earliest timestamp (RFC 3339, ISO 8601, or relative duration such as `1h` or `7d`)
           schema:
             type: string
         - name: to
           in: query
-          description: Latest timestamp boundary (RFC 3339 or Unix ms)
+          description: Latest timestamp (RFC 3339, ISO 8601, or relative duration)
           schema:
             type: string
         - name: limit
@@ -516,10 +561,12 @@ paths:
           description: Maximum number of records to return (1-1000)
           schema:
             type: integer
-            default: 100
+            default: 200
+            minimum: 1
+            maximum: 1000
         - name: cursor
           in: query
-          description: Opaque pagination cursor
+          description: Opaque pagination cursor returned as `next_cursor`
           schema:
             type: string
       responses:
@@ -551,24 +598,28 @@ paths:
           description: Log source ID or source name
           schema:
             type: string
-        - name: record_id
+        - name: id
           in: query
           required: true
-          description: Target log record ID
+          description: Target log record ID from a `/api/v1/logs` entry for the same source
           schema:
             type: string
         - name: before
           in: query
-          description: Number of preceding lines to retrieve (max 50)
+          description: Number of preceding lines to retrieve (0-500)
           schema:
             type: integer
             default: 20
+            minimum: 0
+            maximum: 500
         - name: after
           in: query
-          description: Number of succeeding lines to retrieve (max 50)
+          description: Number of succeeding lines to retrieve (0-500)
           schema:
             type: integer
             default: 20
+            minimum: 0
+            maximum: 500
       responses:
         "200":
           description: Context lines and target record index
@@ -583,10 +634,35 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /api/v1/alerts/channels:
+    get:
+      summary: List configured notification channels
+      description: Returns the notification channels that are currently enabled and configured for delivery.
+      tags:
+        - Alerts
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Configured channels
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configured:
+                    type: array
+                    items:
+                      type: string
+                      enum: [email, discord]
+                    example: [discord]
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+
   /api/v1/alerts/active:
     get:
       summary: List active firing alerts
-      description: Returns currently firing and pending alerts evaluated by the in-memory state machine.
+      description: Returns currently firing rule/target states from the in-memory alert state machine, newest firing first.
       tags:
         - Alerts
       security:
@@ -764,7 +840,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatusResponse"
+                $ref: "#/components/schemas/RuleEnabledResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
@@ -792,7 +868,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatusResponse"
+                $ref: "#/components/schemas/RuleEnabledResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
@@ -871,6 +947,12 @@ paths:
       responses:
         "200":
           description: Exported rules bundle
+          headers:
+            Content-Disposition:
+              description: Attachment filename (`tarsier-alert-rules.json`)
+              schema:
+                type: string
+                example: attachment; filename="tarsier-alert-rules.json"
           content:
             application/json:
               schema:
@@ -883,7 +965,10 @@ paths:
   /api/v1/alerts/rules/import:
     post:
       summary: Import alert rules bundle
-      description: Imports alert rules from a JSON bundle using either `merge` or `replace` mode.
+      description: |
+        Imports alert rules by name from a JSON bundle. `upsert` adds new rules and updates rules with matching
+        names; `skip` adds new rules and leaves existing names unchanged. Validation is atomic and enforces the
+        250-rule cap.
       tags:
         - Alerts
       security:
@@ -891,11 +976,11 @@ paths:
       parameters:
         - name: mode
           in: query
-          description: Import mode (`merge` updates/adds rules; `replace` wipes existing rules)
+          description: Import mode (`upsert` adds or updates by name; `skip` adds only new names)
           schema:
             type: string
-            enum: [merge, replace]
-            default: merge
+            enum: [upsert, skip]
+            default: upsert
       requestBody:
         required: true
         content:
@@ -930,9 +1015,14 @@ paths:
           description: Filter events by rule ID
           schema:
             type: integer
-        - name: status
+        - name: severity
           in: query
-          description: Filter events by status (`firing`, `resolved`)
+          description: Filter events by severity (`info`, `warning`, `critical`)
+          schema:
+            type: string
+        - name: state
+          in: query
+          description: Filter events by state (`firing`, `resolved`)
           schema:
             type: string
         - name: limit
@@ -940,13 +1030,7 @@ paths:
           description: Maximum number of events to return
           schema:
             type: integer
-            default: 100
-        - name: offset
-          in: query
-          description: Event list offset
-          schema:
-            type: integer
-            default: 0
+            default: 200
         - name: cursor
           in: query
           description: Keyset pagination cursor (`<unix_sec>:<id>` or legacy `<unix_sec>`); malformed cursors return HTTP 400 (`invalid_param`)
@@ -971,7 +1055,7 @@ paths:
   /api/v1/alerts/test:
     post:
       summary: Test outbound notification channel
-      description: Dispatches a simulated test alert notification to Discord or SMTP.
+      description: Dispatches a simulated test alert notification to Discord or SMTP with a 15-second timeout.
       tags:
         - Alerts
       security:
@@ -988,13 +1072,23 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatusResponse"
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  channel:
+                    type: string
+                    example: discord
+                  message:
+                    type: string
+                    example: test notification successfully sent to discord
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "502":
-          description: Delivery failed to notification provider
+          description: Delivery failed to notification provider (`test_failed`)
           content:
             application/json:
               schema:
@@ -1003,7 +1097,7 @@ paths:
   /api/v1/system/cleanup/history:
     get:
       summary: Retention cleanup history
-      description: Returns historical records of retention worker execution cycles.
+      description: Returns historical records of retention worker execution cycles, newest first.
       tags:
         - Retention & Cleanup
       security:
@@ -1011,10 +1105,12 @@ paths:
       parameters:
         - name: limit
           in: query
-          description: Maximum runs to retrieve
+          description: Maximum runs to retrieve (positive integer, capped at 200)
           schema:
             type: integer
-            default: 20
+            default: 50
+            minimum: 1
+            maximum: 200
       responses:
         "200":
           description: Cleanup history entries
@@ -1024,6 +1120,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/CleanupRunSummary"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -1032,7 +1130,10 @@ paths:
   /api/v1/system/cleanup/{id}/report:
     get:
       summary: Retrieve pre-cleanup digest report
-      description: Returns the generated plain-text or sandboxed HTML digest report for a specific cleanup cycle.
+      description: |
+        Returns the stored pre-cleanup report for a cleanup run as JSON. `report_format` is inferred from the
+        stored body (`html` or `text`). HTML report bodies are rendered in a sandboxed modal and must be treated
+        as untrusted when shared.
       tags:
         - Retention & Cleanup
       security:
@@ -1044,26 +1145,19 @@ paths:
           description: Cleanup run ID
           schema:
             type: integer
-        - name: format
-          in: query
-          description: Desired response format (`html`, `text`, or `json`)
-          schema:
-            type: string
-            enum: [html, text, json]
-            default: json
       responses:
         "200":
-          description: Digest report content
+          description: Stored report and metadata
           content:
-            text/html:
-              schema:
-                type: string
-            text/plain:
-              schema:
-                type: string
             application/json:
               schema:
                 $ref: "#/components/schemas/CleanupReportResponse"
+        "400":
+          description: Invalid run ID (`invalid_id`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
@@ -1074,16 +1168,20 @@ paths:
   /api/v1/system/cleanup/run:
     post:
       summary: Trigger manual cleanup cycle
-      description: Executes an on-demand retention cycle with optional dry-run mode.
+      description: |
+        Executes an on-demand retention cycle. Set `dry_run=true` to compute the plan and report without deleting
+        data or delivering reports. The write deadline is extended to 5 minutes for manual runs.
       tags:
         - Retention & Cleanup
       security:
         - cookieAuth: []
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/CleanupRunRequest"
+      parameters:
+        - name: dry_run
+          in: query
+          description: If true, compute plan/report without deleting or delivering
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Cleanup run completed
@@ -1091,30 +1189,57 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CleanupRunResult"
+        "400":
+          description: Invalid `dry_run` boolean (`invalid_param`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "409":
-          description: A retention cycle is already in progress
+          description: A retention cycle is already active (`cleanup_in_progress`)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/ErrorInternal"
+        "503":
+          description: Cleanup manager not initialized (`service_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/system/cleanup/template:
     get:
-      summary: Download cleanup report template
-      description: Returns the active plain-text template used to render pre-cleanup reports.
+      summary: Download built-in cleanup report template
+      description: Returns the built-in template (not the custom template configured in YAML).
       tags:
         - Retention & Cleanup
       security:
         - cookieAuth: []
+      parameters:
+        - name: format
+          in: query
+          description: Template format; `html` returns the HTML template, anything else returns plain text
+          schema:
+            type: string
+            enum: [text, html]
+            default: text
       responses:
         "200":
-          description: Template text
+          description: Built-in report template
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
           content:
             text/plain:
+              schema:
+                type: string
+            text/html:
               schema:
                 type: string
         "401":
@@ -1122,19 +1247,31 @@ paths:
 
   /api/v1/system/cleanup/preview:
     post:
-      summary: Preview retention deletion impact
-      description: Simulates retention criteria and calculates byte and line amounts that would be pruned right now.
+      summary: Render a cleanup report template against current plan
+      description: Validates and renders a candidate Go template against a live retention plan (falling back to sample data). Helpers include `formatBytes` and `add`.
       tags:
         - Retention & Cleanup
       security:
         - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CleanupPreviewRequest"
       responses:
         "200":
-          description: Pruning simulation numbers
+          description: Rendered template output
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CleanupPreviewResponse"
+        "400":
+          description: Invalid JSON, template syntax error (`template_syntax_error`), or execution error (`template_execution_error`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -1153,15 +1290,11 @@ paths:
         - ingestKeyAuth: []
       requestBody:
         required: true
+        description: Maximum 500 records and 1 MiB per request. NDJSON expects one JSON object per line with blank lines ignored; JSON expects one array of records.
         content:
           application/x-ndjson:
             schema:
-              oneOf:
-                - $ref: "#/components/schemas/IngestRecord"
-                - type: array
-                  maxItems: 500
-                  items:
-                    $ref: "#/components/schemas/IngestRecord"
+              $ref: "#/components/schemas/IngestRecord"
           application/json:
             schema:
               type: array
@@ -1186,9 +1319,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          $ref: "#/components/responses/ErrorNotFound"
+          description: Request ingest is disabled (`ingest_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
-          description: Body exceeds 1 MiB or batch contains more than 500 records
+          description: Body exceeds 1 MiB or batch contains more than 500 records (`payload_too_large`, `too_many_records`)
           content:
             application/json:
               schema:
@@ -1206,12 +1343,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: Ingest spool is full or unavailable
+          description: Ingest is not configured (`ingest_unavailable`), spool is full (`spool_full`), or spool is closed (`spool_unavailable`)
           headers:
             Retry-After:
               description: Seconds to wait before retrying (present when spool is full)
               schema:
                 type: integer
+                example: 5
           content:
             application/json:
               schema:
@@ -1263,13 +1401,25 @@ paths:
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "409":
-          description: Maximum of 50 active keys reached
+          description: Maximum of 50 active keys reached (`key_limit_reached`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds 4 KiB (`payload_too_large`)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/ErrorInternal"
+        "503":
+          description: Ingest key store not configured (`ingest_keys_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/ingest/keys/{id}:
     delete:
@@ -1292,7 +1442,11 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatusResponse"
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: revoked
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
@@ -1309,7 +1463,7 @@ paths:
         retention, and daily rollups otherwise. `group=week|month|year` reads `req_1d` and is bounded
         to 5 years and 2,000 buckets.
       tags:
-        - Request Ingest
+        - Request Analytics
       security:
         - cookieAuth: []
       parameters:
@@ -1369,7 +1523,7 @@ paths:
       summary: Top request routes
       description: Returns top routes aggregated from the automatically selected raw, hourly, or daily tier.
       tags:
-        - Request Ingest
+        - Request Analytics
       security:
         - cookieAuth: []
       parameters:
@@ -1419,7 +1573,7 @@ paths:
         Returns User-Agent family totals plus top User-Agent labels and client IPs. Labels and IPs
         are available only while the raw request rows are retained.
       tags:
-        - Request Ingest
+        - Request Analytics
       security:
         - cookieAuth: []
       parameters:
@@ -1461,7 +1615,7 @@ paths:
       summary: Recent raw request rows
       description: Returns the latest raw request rows, optionally filtered by source and status class.
       tags:
-        - Request Ingest
+        - Request Analytics
       security:
         - cookieAuth: []
       parameters:
@@ -1536,6 +1690,10 @@ components:
   schemas:
     SettingsSection:
       type: object
+      required:
+        - value
+        - source
+        - version
       properties:
         value:
           type: object
@@ -1548,6 +1706,10 @@ components:
 
     SettingsSaveResponse:
       type: object
+      required:
+        - value
+        - version
+        - restart_required
       properties:
         value:
           type: object
@@ -1559,6 +1721,41 @@ components:
           items:
             type: string
           example: [update_check.enabled]
+
+    SettingsResetResponse:
+      type: object
+      required:
+        - value
+        - source
+        - version
+        - restart_required
+      properties:
+        value:
+          type: object
+        source:
+          type: string
+          enum: [yaml]
+          example: yaml
+        version:
+          type: integer
+          example: 0
+        restart_required:
+          type: array
+          items:
+            type: string
+          example: []
+
+    ReloadResponse:
+      type: object
+      properties:
+        config:
+          type: object
+          description: Effective sanitized configuration after reload
+        restart_required:
+          type: array
+          items:
+            type: string
+          example: []
 
     StatusResponse:
       type: object
@@ -1611,13 +1808,9 @@ components:
     LoginResponse:
       type: object
       required:
-        - status
-        - user
+        - username
       properties:
-        status:
-          type: string
-          example: ok
-        user:
+        username:
           type: string
           example: admin
 
@@ -1625,18 +1818,10 @@ components:
       type: object
       required:
         - username
-        - authenticated
       properties:
         username:
           type: string
           example: admin
-        authenticated:
-          type: boolean
-          example: true
-        expires_at:
-          type: string
-          format: date-time
-          example: 2026-11-22T12:00:00Z
 
     SystemConfigResponse:
       type: object
@@ -1692,7 +1877,7 @@ components:
           example: ok
         version:
           type: string
-          example: 0.1.1
+          example: v0.5.7
         go_version:
           type: string
           example: go1.27
@@ -1725,13 +1910,42 @@ components:
         storage:
           type: object
           properties:
-            logs_bytes:
+            logs_dir_bytes:
               type: integer
             logs_max_bytes:
               type: integer
-            metrics_bytes:
+            logs_chunk_files:
               type: integer
-            metrics_max_bytes:
+            metrics_db:
+              $ref: "#/components/schemas/DBStorageStats"
+            config_db:
+              $ref: "#/components/schemas/DBStorageStats"
+        cleanup_warning:
+          type: object
+          properties:
+            active:
+              type: boolean
+            message:
+              type: string
+        heartbeat:
+          type: object
+          description: Present when the heartbeat worker is configured.
+          properties:
+            enabled:
+              type: boolean
+            target_host:
+              type: string
+            interval_sec:
+              type: integer
+            last_attempt_at:
+              type: integer
+            last_success_at:
+              type: integer
+            last_status_code:
+              type: integer
+            last_error:
+              type: string
+            consecutive_errors:
               type: integer
         ingest:
           type: object
@@ -1747,21 +1961,34 @@ components:
               type: integer
             lag_bytes:
               type: integer
+        log_evaluator_dropped:
+          type: integer
+          description: Log lines dropped before alert evaluation due to bounded queues.
         update:
           $ref: "#/components/schemas/UpdateStatus"
+
+    DBStorageStats:
+      type: object
+      properties:
+        total_bytes:
+          type: integer
+        wal_bytes:
+          type: integer
+        freelist_bytes:
+          type: integer
 
     UpdateStatus:
       type: object
       properties:
         current:
           type: string
-          example: "1.3.2"
+          example: "0.5.7"
         latest:
           type: string
-          example: "1.4.0"
+          example: "0.5.8"
         url:
           type: string
-          example: "https://github.com/dale-tomson/Tarsier/releases/tag/v1.4.0"
+          example: "https://github.com/dale-tomson/Tarsier/releases/tag/v0.5.8"
         update_available:
           type: boolean
         checked_at:
@@ -1913,47 +2140,105 @@ components:
         state:
           type: string
           example: "running"
-        status:
-          type: string
-          example: "Up 3 days"
         health:
           type: string
-          example: "healthy"
-        restarts:
+          enum: [green, amber, red]
+          example: green
+        uptime_s:
+          type: integer
+          example: 259200
+        restart_count:
           type: integer
           example: 0
-        cpu_percent:
-          type: number
-          example: 2.45
-        mem_usage:
-          type: integer
-          example: 33554432
-        mem_limit:
-          type: integer
-          example: 268435456
-        net_rx_bytes:
-          type: integer
-          example: 1048576
-        net_tx_bytes:
-          type: integer
-          example: 2097152
+        first_seen:
+          type: string
+          format: date-time
+        last_seen:
+          type: string
+          format: date-time
+        metrics:
+          type: object
+          properties:
+            cpu_pct:
+              type: number
+            mem_used:
+              type: integer
+            mem_limit:
+              type: integer
+            mem_pct:
+              type: number
+            net_rx_bps:
+              type: number
+            net_tx_bps:
+              type: number
+        today:
+          type: object
+          properties:
+            cpu:
+              type: object
+              properties:
+                avg_pct:
+                  type: number
+                peak_pct:
+                  type: number
+            ram:
+              type: object
+              properties:
+                avg_bytes:
+                  type: integer
+                peak_bytes:
+                  type: integer
+
+    ContainersListResponse:
+      type: object
+      properties:
+        docker_connected:
+          type: boolean
+        containers:
+          type: array
+          items:
+            $ref: "#/components/schemas/ContainerSummary"
 
     ContainerDetail:
       type: object
       properties:
-        summary:
+        container:
           $ref: "#/components/schemas/ContainerSummary"
-        events:
+        daily_history:
           type: array
           items:
             type: object
             properties:
-              action:
+              date:
                 type: string
-                example: restart
-              timestamp:
+              cpu:
+                type: object
+                properties:
+                  avg_pct:
+                    type: number
+                  peak_pct:
+                    type: number
+              ram:
+                type: object
+                properties:
+                  avg_bytes:
+                    type: integer
+                  peak_bytes:
+                    type: integer
+        recent_events:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+              ts:
                 type: string
                 format: date-time
+              type:
+                type: string
+              detail:
+                type: string
 
     LogSource:
       type: object
@@ -1961,22 +2246,39 @@ components:
         id:
           type: integer
           example: 1
-        type:
+        kind:
           type: string
-          enum: [docker, file]
-          example: docker
+          example: container
         name:
           type: string
           example: "tarsier"
-        path:
+        last_seen:
           type: string
-          example: "/var/run/docker.sock"
-        active:
-          type: boolean
-          example: true
-        total_bytes:
+          format: date-time
+        buffered_lines:
           type: integer
-          example: 2457600
+        status:
+          type: string
+          description: Container status when the source is a container
+          example: running
+
+    LogSourcesResponse:
+      type: object
+      properties:
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogSource"
+
+    LogSourceMeta:
+      type: object
+      properties:
+        id:
+          type: integer
+        kind:
+          type: string
+        name:
+          type: string
 
     LogRecord:
       type: object
@@ -1987,52 +2289,57 @@ components:
         ts:
           type: string
           format: date-time
-          example: "2026-11-21T12:00:00Z"
+        ts_src:
+          type: integer
+          description: Timestamp source indicator (0 parsed from line, 1 ingest time)
         level:
           type: string
-          enum: [DEBUG, INFO, WARN, ERROR, FATAL]
-          example: INFO
+          enum: [debug, info, warn, error, fatal]
+          example: info
+        level_src:
+          type: integer
+          description: Level source indicator (0 parsed from line, 1 inferred/default)
         stream:
           type: string
-          enum: [stdout, stderr]
+          description: Empty when stream is unavailable
           example: stdout
-        message:
+        line:
           type: string
           example: "Server listening on :8080"
-        inferred_ts:
-          type: boolean
-          example: false
-        inferred_level:
-          type: boolean
-          example: false
 
     LogSearchResponse:
       type: object
       properties:
-        records:
-          type: array
-          items:
-            $ref: "#/components/schemas/LogRecord"
-        cursor:
-          type: string
-          nullable: true
+        source:
+          $ref: "#/components/schemas/LogSourceMeta"
+        from_cache:
+          type: boolean
+        scanned_blocks:
+          type: integer
         has_more:
           type: boolean
           example: false
+        next_cursor:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogRecord"
 
     LogContextResponse:
       type: object
       properties:
-        records:
-          type: array
-          items:
-            $ref: "#/components/schemas/LogRecord"
         target_index:
           type: integer
           example: 20
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogRecord"
 
     ActiveAlert:
       type: object
+      description: Tracked non-OK rule/target state from the alert state machine.
       properties:
         rule_id:
           type: integer
@@ -2040,32 +2347,39 @@ components:
         rule_name:
           type: string
           example: "High Host CPU"
-        kind:
+        target:
           type: string
-          enum: [metric, container, log]
-          example: metric
+          example: host
+        state:
+          type: string
+          enum: [pending, firing]
+          example: firing
         severity:
           type: string
           enum: [info, warning, critical]
           example: warning
-        target:
+        since:
+          type: integer
+          description: Unix seconds when the current state began
+        last_fired:
+          type: integer
+          description: Unix seconds of the last firing transition
+        last_notified:
+          type: integer
+          description: Unix seconds of the last notification
+        notified_sev:
           type: string
-          example: host
-        summary:
-          type: string
-          example: "Host CPU utilization > 85%"
-        description:
-          type: string
-        state:
-          type: string
-          enum: [firing, pending]
-          example: firing
-        fired_at:
-          type: string
-          format: date-time
+        active_event_id:
+          type: integer
         last_value:
           type: number
           example: 89.2
+        last_summary:
+          type: string
+        last_details:
+          type: object
+          additionalProperties:
+            type: string
 
     AlertRule:
       type: object
@@ -2095,7 +2409,7 @@ components:
           example: warning
         condition_json:
           type: string
-          example: '{"metric":"cpu_utilization","operator":">","threshold":85}'
+          example: '{"metric":"cpu_pct","operator":">","threshold":90}'
         for_sec:
           type: integer
           description: Sustained duration before firing
@@ -2110,10 +2424,25 @@ components:
           type: array
           items:
             type: string
+            enum: [email, discord]
           example: ["discord"]
+        notify_recovery:
+          type: boolean
+          default: false
         enabled:
           type: boolean
           default: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        channel_warnings:
+          type: array
+          description: Computed per response; lists rule channels that are not configured.
+          items:
+            type: string
 
     AlertRuleWithState:
       allOf:
@@ -2137,7 +2466,8 @@ components:
       properties:
         id:
           type: string
-          example: "host_high_cpu"
+          enum: [high-host-cpu, disk-almost-full, high-host-memory, host-no-data, container-down, container-oom, container-restart-loop, log-error-burst]
+          example: "high-host-cpu"
         name:
           type: string
           example: "Host High CPU Usage"
@@ -2214,18 +2544,25 @@ components:
           items:
             $ref: "#/components/schemas/AlertRule"
 
+    RuleEnabledResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        enabled:
+          type: boolean
+          example: true
+
     ImportRulesResponse:
       type: object
       properties:
         imported:
           type: integer
           example: 5
-        updated:
+        skipped:
           type: integer
           example: 1
-        mode:
-          type: string
-          example: merge
 
     AlertEvent:
       type: object
@@ -2242,14 +2579,28 @@ components:
         target:
           type: string
           example: host
-        status:
+        severity:
+          type: string
+          enum: [info, warning, critical]
+          example: warning
+        state:
           type: string
           enum: [firing, resolved]
           example: firing
+        started:
+          type: integer
+          description: Unix seconds
+        resolved:
+          type: integer
+          description: Unix seconds (0 while unresolved)
         summary:
           type: string
           example: "CPU utilization reached 92%"
-        timestamp:
+        details_json:
+          type: string
+        notify_status:
+          type: string
+        created_at:
           type: string
           format: date-time
 
@@ -2271,27 +2622,40 @@ components:
           example: 12
         trigger:
           type: string
-          enum: [scheduled, manual]
+          enum: [scheduled, manual, emergency]
           example: scheduled
         dry_run:
           type: boolean
           example: false
-        status:
-          type: string
-          enum: [running, completed, failed]
-          example: completed
         started_at:
           type: string
           format: date-time
-        completed_at:
+        finished_at:
           type: string
           format: date-time
+        duration_ms:
+          type: integer
+        status:
+          type: string
+          enum: [running, completed, blocked, failed]
+          example: completed
         logs_deleted:
           type: integer
           example: 14
+        metrics_deleted:
+          type: integer
+          example: 0
+        events_deleted:
+          type: integer
+          example: 2
         bytes_reclaimed:
           type: integer
           example: 9437184
+        report_status:
+          type: string
+          enum: [sent, partial, failed, skipped]
+        report_detail:
+          type: string
 
     CleanupReportResponse:
       type: object
@@ -2299,46 +2663,110 @@ components:
         id:
           type: integer
           example: 12
-        report_text:
+        trigger:
           type: string
-        report_html:
-          type: string
-
-    CleanupRunRequest:
-      type: object
-      properties:
         dry_run:
           type: boolean
-          default: false
+        started_at:
+          type: string
+          format: date-time
+        report_format:
+          type: string
+          enum: [html, text]
+        report_status:
+          type: string
+        report_body:
+          type: string
 
     CleanupRunResult:
       type: object
       properties:
-        status:
+        id:
+          type: integer
+        trigger:
           type: string
-          example: completed
+          enum: [scheduled, manual, emergency]
         dry_run:
           type: boolean
           example: false
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        duration_ms:
+          type: integer
+        status:
+          type: string
+          enum: [completed, blocked, failed]
+          example: completed
         logs_deleted:
+          type: integer
+          example: 0
+        metrics_deleted:
+          type: integer
+          example: 0
+        events_deleted:
           type: integer
           example: 0
         bytes_reclaimed:
           type: integer
           example: 0
+        report_status:
+          type: string
+        report_detail:
+          type: string
+        report_format:
+          type: string
+          enum: [html, text]
+        report_body:
+          type: string
+        report:
+          type: object
+          description: Structured pre-cleanup report digest
+        delivery:
+          type: object
+          description: Present when report delivery was attempted
+          properties:
+            overall_status:
+              type: string
+              enum: [sent, partial, failed, skipped]
+            should_proceed:
+              type: boolean
+            warning_active:
+              type: boolean
+            outcomes:
+              type: array
+              items:
+                type: object
+                properties:
+                  channel:
+                    type: string
+                  attempts:
+                    type: integer
+                  succeeded:
+                    type: boolean
+                  last_error:
+                    type: string
+
+    CleanupPreviewRequest:
+      type: object
+      required:
+        - template
+      properties:
+        format:
+          type: string
+          enum: [text, html]
+          default: text
+        template:
+          type: string
 
     CleanupPreviewResponse:
       type: object
       properties:
-        expired_chunks_count:
-          type: integer
-          example: 6
-        estimated_bytes_reclaim:
-          type: integer
-          example: 393216
-        estimated_lines_count:
-          type: integer
-          example: 1420
+        rendered:
+          type: string
 
     IngestRecord:
       type: object
