@@ -5,6 +5,7 @@
 * **Exception:** This rule holds false **only** if the changes are directly related to the current active working branch you are already checked out on. Never commit directly to `main`.
 * **Commit Granularity:** Keep commits atomic, scoped to one feature/task, with clear imperative messages.
 * **Pull Request Messages:** Upon pushing any branch, always provide a complete, copyable GitHub PR title and description in Markdown format strictly matching the repository template in [`.github/pull_request_template.md`](.github/pull_request_template.md) (including Summary, Type of Change, Architectural Constraints & PRAGMAs Checklist, Test Verification, and Acceptance Checklist).
+* **Release Notes & Wiki Sync (Mandatory Pre-Push):** Before pushing any branch, update `docs/wiki/Release-Notes.md` for the current release or `Unreleased` with every operator-visible change, and keep version references aligned across `docs/openapi.yaml`, `Readme.md`, `docs/README.md`, and the relevant `docs/wiki/` pages. The GitHub Wiki is synced from `docs/wiki/` only after merge to `main`; never edit the wiki repository directly. The pre-push hook verifies that `docs/wiki/Release-Notes.md` contains the latest release tag and blocks the push when it is missing.
 
 ## 2. Project Overview & Core Constraints
 Tarsier is a lightweight, self-hosted, single-server observability tool distributed as a single static Go binary and multi-arch container image (`linux/amd64`, `linux/arm64`).

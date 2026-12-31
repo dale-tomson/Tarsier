@@ -104,7 +104,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tarsier ./cmd/tarsier
 2. Keep commits atomic and use imperative messages.
 3. Use the repository pull request template, including the constraints checklist and test verification.
 4. Run the full race test suite, formatting, and vet before pushing.
-5. Never commit real secrets, webhook URLs, password hashes, or session secrets. Screenshots must use synthetic demo data.
+5. Update `docs/wiki/Release-Notes.md` with operator-visible changes for the current release or `Unreleased`, and keep version references in `docs/openapi.yaml`, `Readme.md`, `docs/README.md`, and relevant `docs/wiki/` pages aligned. The pre-push hook checks that the latest release tag is present in the wiki release notes; the wiki sync workflow publishes `docs/wiki/` after merge to `main`.
+6. Never commit real secrets, webhook URLs, password hashes, or session secrets. Screenshots must use synthetic demo data.
 
 ---
 
