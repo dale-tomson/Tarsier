@@ -16,7 +16,7 @@
   <a href="#hard-operational-budgets"><img src="https://img.shields.io/badge/node.js-none-success.svg" alt="Zero Node"></a>
 </p>
 
-**Tarsier** is a single-server observability engine and web dashboard engineered for VPS nodes, homelabs, and edge deployments where monitoring tooling must never starve primary workloads. Packaged as a single static Go binary (`CGO_ENABLED=0`) and container image targeting **`< 256 MB` RAM** (`GOMEMLIMIT=200MiB`), it combines host telemetry, Docker container monitoring, compressed log chunk storage with fast search, in-memory alerting, automated database compaction, and pre-cleanup digest reports into one self-contained service with zero external dependencies.
+**Tarsier** is a single-server observability engine and web dashboard for VPS nodes, homelabs, and edge deployments where monitoring must not compete with production workloads. It ships as one static Go binary (`CGO_ENABLED=0`) and multi-arch container image (`linux/amd64`, `linux/arm64`) targeting **`< 256 MB` RAM** (`GOMEMLIMIT=200MiB`). It combines host telemetry, Docker container monitoring, compressed log storage and search, alert rules with Discord and SMTP notifications, request telemetry with tiered retention, database-backed runtime settings, update checks, and pre-cleanup reports in one process with no external dependencies or frontend build chain.
 
 <p align="center">
   <img src="docs/wiki/images/02-overview-dashboard.png" alt="Tarsier Overview Dashboard" width="100%">
@@ -39,106 +39,56 @@
 | **CPU Overhead** | `< 5%` of one core idle/normal (`0.1–0.5 CPU`) | Zero-alloc `[]byte` log scanning (`< 10 µs`/line), single-writer SQLite queues |
 | **Native Dependencies** | Zero CGO | Pure Go (`modernc.org/sqlite`, `klauspost/compress/zstd`), compiles with `CGO_ENABLED=0` |
 | **Frontend Runtime** | Zero Node.js | Vendored `petite-vue` (~6 KB), `Pico.css` v2, and `uPlot` embedded via `embed.FS` |
-| **Storage Architecture** | Two SQLite DBs only (`config.db`, `metrics.db`) | Append-only `64 KB` Zstd `.chunk` files for logs; no `logs.db` or FTS5 bloat |
+| **Storage Architecture** | Two SQLite DBs (`config.db`, `metrics.db`) plus log chunks | Append-only `64 KB` Zstd `.chunk` files for logs; no `logs.db` or FTS5 tables |
 
 ---
 
-## Quick Start Guides
+## Quick Start
 
-### 1. One-Line Docker Run (30-Second Evaluation)
-
-Run Tarsier instantly against your local Docker daemon:
+The fastest path on a Linux host with Docker is the deployment bundle installer:
 
 ```bash
-docker run -d \
-  --name tarsier \
-  -p 8080:8080 \
-  -v /var/run/docker.sock:/var/run/docker.sock:ro \
-  -v tarsier-data:/data \
-  -e TARSIER_ADMIN_USER=admin \
-  -e TARSIER_ADMIN_PASSWORD_HASH='$2a$12$ynZsf5yrFkCAE3V2kOMY6uPVgENIRXSBRxAVF9H8Jb0pKy4j.mztW' \
-  ghcr.io/dale-tomson/tarsier:latest
+curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash -s -- --start
 ```
 
-Open `http://localhost:8080` and log in with username `admin` and password `admin`.
+The installer prepares `.env` and `tarsier.yaml`, generates a session secret, and starts the container with the deployment bundle. For a pinned release, custom directory, or the other installation options:
 
-*(Note: On macOS / Windows Docker Desktop, `/proc` reflects the LinuxKit VM. For physical host telemetry, run on bare-metal or VPS Linux).*
+- **Single Docker command for local evaluation** — see [Quick Install](https://github.com/dale-tomson/Tarsier/wiki/Quick-Install).
+- **Manual Compose, bare-metal binary, systemd, reverse proxies, and Docker Desktop caveats** — see [Deployment Options](https://github.com/dale-tomson/Tarsier/wiki/Setup-Deployment).
+- **Host mounts, Docker socket permissions, and environment variables** — see [Configuration Model & Reload](https://github.com/dale-tomson/Tarsier/wiki/Setup-Configuration) and [Full Environment Breakdown](https://github.com/dale-tomson/Tarsier/wiki/Setup-Environment-Reference).
 
-### 2. Production Docker Compose
-
-For persistent single-server production deployment with host telemetry:
-
-```yaml
-services:
-  tarsier:
-    image: ghcr.io/dale-tomson/tarsier:latest
-    container_name: tarsier
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8080:8080"
-    environment:
-      - GOMEMLIMIT=200MiB
-      - TARSIER_ADMIN_USER=admin
-      - TARSIER_ADMIN_PASSWORD_HASH='$2a$12$ynZsf5yrFkCAE3V2kOMY6uPVgENIRXSBRxAVF9H8Jb0pKy4j.mztW'
-      - TARSIER_SESSION_SECRET=change-me-to-a-secure-random-32-byte-hex-string
-      - HOST_PROC=/host/proc
-      - HOST_SYS=/host/sys
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - ./data:/data
-      - ./tarsier.yaml:/config/tarsier.yaml:ro
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.50"
-```
-
-Start the service:
-
-```bash
-docker compose up -d
-```
-
-### 3. One-Line Automated Installer
-
-Run the automated installer on any systemd-compatible Linux server with Docker:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash
-```
-
-This interactive script verifies prerequisites, sets up `/opt/tarsier`, configures environment secrets, and starts the container bundle.
+The example admin password hash commonly used for local evaluation is `admin`; change it and set a random `TARSIER_SESSION_SECRET` before exposing an instance.
 
 ---
 
 ## Core Capabilities
 
-* **Host Telemetry Collection:** Direct parsing of `/host/proc`, `/host/sys`, and `statfs` for CPU utilization, load averages, memory distribution, disk space, and network interface throughput.
-* **Container Lifecycle Tracking:** Discovery and real-time event streaming (`start`, `stop`, `die`, `oom`, `restart`) directly over `/var/run/docker.sock` without the Docker SDK.
-* **Multi-Tier Metric Rollups:** Ingestion of 10-second raw samples downsampled automatically to `sample_1m`, `sample_5m`, and `sample_1d` rollups for long-term capacity planning.
-* **Zero-Alloc Log Search:** In-place sub-10 µs timestamp and level detection across JSON, logfmt, and syslog formats, stored in 64 KB Zstandard chunks with Boyer-Moore byte matching and surrounding line context inspection.
-* **In-Memory Alerting Engine:** Metric thresholds, log pattern frequencies, and container lifecycle events evaluated through a state machine with hysteresis, sustained duration (`for`), and dispatch via Discord and SMTP.
-* **Pre-Cleanup Reports & Maintenance:** Automatic pattern clustering replacing dynamic variables (`{uuid}`, `{ip}`) to deliver error digests before instant $O(1)$ chunk file pruning and bounded SQLite incremental vacuuming.
+- **Host monitoring** — direct `procfs`, `sysfs`, and `statfs` collection for CPU, load, memory, disk, and network metrics with `10s` raw samples and `1m`/`5m`/`1d` rollups. See [Host Monitoring](https://github.com/dale-tomson/Tarsier/wiki/Features-Host-Monitoring).
+- **Container monitoring** — discovery, live resource stats, health indicators, restart counts, and lifecycle events over the Docker socket without the Docker SDK. See [Container Monitoring](https://github.com/dale-tomson/Tarsier/wiki/Features-Container-Monitoring).
+- **Log explorer and search** — zero-alloc timestamp and level detection, compressed chunk storage, text and regex search, severity/time filters, live tail, and surrounding-line context. See [Log Explorer & Search](https://github.com/dale-tomson/Tarsier/wiki/Features-Log-Explorer).
+- **Request telemetry** — opt-in authenticated ingest with API keys, a bounded disk spool, exactly-once worker ingestion, hourly and daily rollups, latency percentiles, and tiered retention. See [Request Telemetry](https://github.com/dale-tomson/Tarsier/wiki/Features-Request-Telemetry).
+- **Alerting and notifications** — metric, container lifecycle, and log pattern rules with sustained durations, cooldowns, recovery notifications, Discord webhooks, and SMTP email. See [Alert Rules & Evaluation](https://github.com/dale-tomson/Tarsier/wiki/Features-Alert-Rules) and [Notification Channels](https://github.com/dale-tomson/Tarsier/wiki/Features-Notification-Channels).
+- **Runtime settings** — database-backed overrides for selected configuration sections with live reload or restart-required reporting. See [Runtime Settings](https://github.com/dale-tomson/Tarsier/wiki/Features-Runtime-Settings).
+- **Cleanup reports and maintenance** — scheduled retention cleanup, emergency log eviction, pre-cleanup digest reports, dry runs, and SQLite maintenance. See [Cleanup Reports & Dry Run](https://github.com/dale-tomson/Tarsier/wiki/Features-Cleanup-Reports).
+- **Update checks** — optional GitHub release checks with a persisted status and dashboard banner; updates are never downloaded or installed automatically. See [Update Checks & Upgrades](https://github.com/dale-tomson/Tarsier/wiki/Features-Update-Checks).
 
 ---
 
 ## Documentation
 
-Full operational and developer documentation is maintained in the [GitHub Wiki](https://github.com/dale-tomson/Tarsier/wiki):
+Full operational, API, and developer documentation is maintained in the [GitHub Wiki](https://github.com/dale-tomson/Tarsier/wiki). The canonical REST contract is [`docs/openapi.yaml`](docs/openapi.yaml).
 
-| Guide | Description |
+| Section | Pages |
 |---|---|
-| [Quickstart & Deployment](docs/wiki/01-Quickstart-and-Deployment.md) | Docker Compose, standalone binary, systemd service, and reverse proxy setups (Nginx, Caddy, Traefik). |
-| [Configuration & Operations](docs/wiki/02-Configuration-and-Operations.md) | Complete `tarsier.yaml` reference, environment expansion, and operational troubleshooting playbooks. |
-| [Host & Container Monitoring](docs/wiki/03-Host-and-Container-Monitoring.md) | Telemetry collection mechanics, container metrics streaming, and multi-tier downsampler architecture. |
-| [Log Search & Retention](docs/wiki/04-Log-Search-and-Retention.md) | Format detection heuristics, 64 KB Zstd chunk format, Boyer-Moore search, and compaction mechanics. |
-| [Alerting & Notifications](docs/wiki/05-Alerting-and-Notifications.md) | Rule persistence in `config.db`, state machine hysteresis, Discord webhook, and SMTP configuration. |
-| [REST API & Automation](docs/wiki/06-REST-API-and-Automation.md) | OpenAPI 3.1.0 specification, session authentication, and integration with Postman/Bruno/curl. |
-| [Developer Internals](docs/wiki/07-Developer-Internals-and-Contributing.md) | Architecture deep dive, SQLite WAL single-writer concurrency, testing standards, and PR workflows. |
-| [Future Features](docs/wiki/Future-Features.md) | High-level roadmap and architectural overview of selected upcoming capabilities. |
+| **Introduction** | [Overview](https://github.com/dale-tomson/Tarsier/wiki/Home) · [Architecture & Key Concepts](https://github.com/dale-tomson/Tarsier/wiki/Introduction-Architecture) · [Contributing & Testing](https://github.com/dale-tomson/Tarsier/wiki/Developer-Contributing) · [Release Notes](https://github.com/dale-tomson/Tarsier/wiki/Release-Notes) |
+| **Walkthrough** | [Guided UI Walkthrough](https://github.com/dale-tomson/Tarsier/wiki/Walkthrough) |
+| **Quick Install** | [Quick Install](https://github.com/dale-tomson/Tarsier/wiki/Quick-Install) |
+| **Setup & Configuration** | [Deployment Options](https://github.com/dale-tomson/Tarsier/wiki/Setup-Deployment) · [Configuration Model & Reload](https://github.com/dale-tomson/Tarsier/wiki/Setup-Configuration) · [Full YAML Breakdown](https://github.com/dale-tomson/Tarsier/wiki/Setup-YAML-Reference) · [Full Environment Breakdown](https://github.com/dale-tomson/Tarsier/wiki/Setup-Environment-Reference) |
+| **Features** | [Host Monitoring](https://github.com/dale-tomson/Tarsier/wiki/Features-Host-Monitoring) · [Container Monitoring](https://github.com/dale-tomson/Tarsier/wiki/Features-Container-Monitoring) · [Log Explorer & Search](https://github.com/dale-tomson/Tarsier/wiki/Features-Log-Explorer) · [Request Telemetry](https://github.com/dale-tomson/Tarsier/wiki/Features-Request-Telemetry) · [Alert Rules & Evaluation](https://github.com/dale-tomson/Tarsier/wiki/Features-Alert-Rules) · [Notification Channels](https://github.com/dale-tomson/Tarsier/wiki/Features-Notification-Channels) · [Runtime Settings](https://github.com/dale-tomson/Tarsier/wiki/Features-Runtime-Settings) · [Cleanup Reports & Dry Run](https://github.com/dale-tomson/Tarsier/wiki/Features-Cleanup-Reports) · [Update Checks & Upgrades](https://github.com/dale-tomson/Tarsier/wiki/Features-Update-Checks) |
+| **API Endpoints** | [API Overview](https://github.com/dale-tomson/Tarsier/wiki/API-Endpoints) · [Authentication & Sessions](https://github.com/dale-tomson/Tarsier/wiki/API-Auth) · [System & Updates](https://github.com/dale-tomson/Tarsier/wiki/API-System) · [Runtime Settings](https://github.com/dale-tomson/Tarsier/wiki/API-Settings) · [Host, Metrics & Containers](https://github.com/dale-tomson/Tarsier/wiki/API-Telemetry) · [Logs](https://github.com/dale-tomson/Tarsier/wiki/API-Logs) · [Alerts](https://github.com/dale-tomson/Tarsier/wiki/API-Alerts) · [Cleanup & Reports](https://github.com/dale-tomson/Tarsier/wiki/API-Cleanup) · [Request Ingest & Keys](https://github.com/dale-tomson/Tarsier/wiki/API-Request-Ingest) · [Request Analytics](https://github.com/dale-tomson/Tarsier/wiki/API-Request-Analytics) · [Automation Recipes](https://github.com/dale-tomson/Tarsier/wiki/API-Recipes) |
+| **Operations & Security** | [Operational Limits](https://github.com/dale-tomson/Tarsier/wiki/Operations-Limits) · [Retention & Cleanup](https://github.com/dale-tomson/Tarsier/wiki/Operations-Retention) · [Privacy & Data Handling](https://github.com/dale-tomson/Tarsier/wiki/Operations-Privacy) · [Security](https://github.com/dale-tomson/Tarsier/wiki/Operations-Security) · [Troubleshooting](https://github.com/dale-tomson/Tarsier/wiki/Operations-Troubleshooting) |
+| **Roadmap** | [Roadmap](https://github.com/dale-tomson/Tarsier/wiki/Roadmap) |
+| **OpenAPI** | [`openapi.yaml`](docs/openapi.yaml) · [API client and spec notes](docs/README.md) |
 
 ---
 
@@ -162,8 +112,8 @@ make test
 # Build single static binary (output at bin/tarsier)
 make build
 
-# Validate configuration file
-./bin/tarsier -test-config -config ./tarsier.yaml
+# Validate the example configuration
+./bin/tarsier -test-config -config ./tarsier.example.yaml
 ```
 
 To build the minimal distroless Docker container image locally:
@@ -176,10 +126,12 @@ docker build -t tarsier:local .
 
 ## Security Best Practices
 
-1. **Reverse Proxy & HTTPS:** Always terminate TLS in production using Caddy, Nginx, or Traefik with automatic certificates.
-2. **Docker Socket Hardening:** Mount `/var/run/docker.sock` strictly read-only (`:ro`) and isolate Tarsier to a management network.
-3. **Restricted Host Mounts:** Always mount `/host/proc` and `/host/sys` read-only (`:ro`).
-4. **Secrets Management:** Keep passwords, webhook URLs, and session secrets in environment variables rather than plaintext YAML files.
+- **TLS reverse proxy:** Terminate HTTPS in production with Caddy, Nginx, or Traefik and configure `server.base_url` and `server.trusted_proxies` correctly.
+- **Host and Docker access:** Mount `/var/run/docker.sock` and host `/proc`, `/sys`, `/` paths read-only; grant socket access with a minimal UID/GID or `group_add` strategy.
+- **Secrets management:** Keep `TARSIER_ADMIN_PASSWORD_HASH`, `TARSIER_SESSION_SECRET`, SMTP credentials, and Discord webhook URLs in environment variables or expanded YAML, never in committed files or runtime settings.
+- **Request ingest keys:** Store key secrets once, bind keys to a single source where possible, and rotate or revoke unused keys from Settings or the API.
+
+See [Security](https://github.com/dale-tomson/Tarsier/wiki/Operations-Security), [Deployment Options](https://github.com/dale-tomson/Tarsier/wiki/Setup-Deployment), and [Request Ingest & API Keys](https://github.com/dale-tomson/Tarsier/wiki/Features-Request-Ingest) for the full guidance.
 
 ---
 

@@ -13,7 +13,7 @@ The repository deployment bundle contains a Compose file, an example configurati
 Run on a Linux host with Docker:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dale-tomson/Tarsier/main/deploy/install.sh | bash -s -- --start
 ```
 
 The installer downloads the deployment bundle, creates a session secret, prepares `.env` and `tarsier.yaml`, and starts the container. To pin a release or choose a directory:
