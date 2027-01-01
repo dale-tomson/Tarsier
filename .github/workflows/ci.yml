@@ -25,8 +25,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    name: Decide Whether CI Runs
+    runs-on: ubuntu-latest
+    outputs:
+      run_ci: ${{ steps.check.outputs.run_ci }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Skip CI when VERSION bumps minor or major
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          HEAD_VERSION=$(tr -d '[:space:]' < tarsier/VERSION)
+          BASE="${{ github.event.before }}"
+          BASE_VERSION=""
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_VERSION=$(git show "$BASE:tarsier/VERSION" 2>/dev/null | tr -d '[:space:]' || true)
+          fi
+          if [ -z "$BASE_VERSION" ]; then
+            BASE_VERSION=$(git tag -l 'v*' --sort=-v:refname | head -n1 | sed 's/^v//' | sed 's/-.*//')
+          fi
+
+          if [ -z "$HEAD_VERSION" ]; then
+            echo "tarsier/VERSION is empty" >&2
+            exit 1
+          fi
+          if [ "${HEAD_VERSION%.*}" != "${BASE_VERSION%.*}" ]; then
+            echo "VERSION minor/major changed ($BASE_VERSION -> $HEAD_VERSION); release workflow handles verification"
+            echo "run_ci=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: Lint & Test
+    needs: [gate]
+    if: github.event_name == 'pull_request' || needs.gate.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -58,6 +100,8 @@ jobs:
 
   memory-leak-test:
     name: Memory Leak & Resource Bounds
+    needs: [gate]
+    if: github.event_name == 'pull_request' || needs.gate.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -76,6 +120,8 @@ jobs:
 
   docker-smoke:
     name: Docker Build Smoke Test
+    needs: [gate]
+    if: github.event_name == 'pull_request' || needs.gate.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
