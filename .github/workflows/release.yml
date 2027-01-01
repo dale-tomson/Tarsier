@@ -2,6 +2,10 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - 'tarsier/VERSION'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -26,6 +30,7 @@ jobs:
     outputs:
       tag_name: ${{ steps.resolve_tag.outputs.tag_name }}
       is_beta: ${{ steps.resolve_tag.outputs.is_beta }}
+      skip: ${{ steps.resolve_tag.outputs.skip }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -36,26 +41,55 @@ jobs:
       - name: Resolve Tag and Beta Status
         id: resolve_tag
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          EVENT="${{ github.event_name }}"
+          HEAD_VERSION=$(tr -d '[:space:]' < tarsier/VERSION)
+          if [ -z "$HEAD_VERSION" ]; then
+            echo "::error::tarsier/VERSION is empty" >&2
+            exit 1
+          fi
+
+          TAG=""
+          SKIP=false
+          MODE="tag"
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            MODE="dispatch"
             TAG="${{ github.event.inputs.tag }}"
-          else
+          elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            MODE="tag"
             TAG="${GITHUB_REF_NAME}"
-          fi
-
-          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
-
-          if [[ "$TAG" =~ -(beta|alpha|rc) || "$TAG" == *beta* ]]; then
-            echo "is_beta=true" >> "$GITHUB_OUTPUT"
-            echo "Identified Beta pre-release tag: $TAG"
           else
-            echo "is_beta=false" >> "$GITHUB_OUTPUT"
-            echo "Identified Stable release tag: $TAG"
+            MODE="branch"
+            BASE="${{ github.event.before }}"
+            BASE_VERSION=""
+            if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+              BASE_VERSION=$(git show "$BASE:tarsier/VERSION" 2>/dev/null | tr -d '[:space:]' || true)
+            fi
+            if [ -z "$BASE_VERSION" ]; then
+              BASE_VERSION=$(git tag -l 'v*' --sort=-v:refname | head -n1 | sed 's/^v//' | sed 's/-.*//')
+            fi
+
+            if [ "${HEAD_VERSION%.*}" = "${BASE_VERSION%.*}" ]; then
+              echo "VERSION patch-only change ($BASE_VERSION -> $HEAD_VERSION); release is manual"
+              SKIP=true
+            else
+              TAG="v$HEAD_VERSION"
+            fi
           fi
 
-          # If triggered manually and tag does not exist yet on remote, create and push it
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if git rev-parse "$TAG" >/dev/null 2>&1; then
-              echo "Tag $TAG already exists locally."
+          if [ "$MODE" != "branch" ] && [ "$TAG" != "v$HEAD_VERSION" ]; then
+            echo "::error::Tag '$TAG' does not match tarsier/VERSION '$HEAD_VERSION' (expected 'v$HEAD_VERSION')" >&2
+            exit 1
+          fi
+
+          if [ "$SKIP" = "false" ]; then
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+              if [ "$MODE" = "branch" ]; then
+                echo "Tag $TAG already exists; nothing to release."
+                SKIP=true
+              else
+                echo "Tag $TAG already exists."
+              fi
             else
               echo "Creating and pushing tag $TAG..."
               git config user.name "github-actions[bot]"
@@ -65,8 +99,21 @@ jobs:
             fi
           fi
 
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG" =~ -(beta|alpha|rc) || "$TAG" == *beta* ]]; then
+            echo "is_beta=true" >> "$GITHUB_OUTPUT"
+            echo "Identified Beta pre-release tag: $TAG"
+          else
+            echo "is_beta=false" >> "$GITHUB_OUTPUT"
+            echo "Identified Stable release tag: $TAG"
+          fi
+
   test:
     name: Run Verification Tests
+    needs: [init]
+    if: needs.init.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -91,6 +138,7 @@ jobs:
     name: Build Binaries & Publish Release
     runs-on: ubuntu-latest
     needs: [init, test]
+    if: needs.init.outputs.skip != 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -119,7 +167,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [init, test, goreleaser]
     # Skip Docker image generation and registry push for beta pre-releases
-    if: needs.init.outputs.is_beta != 'true'
+    if: needs.init.outputs.skip != 'true' && needs.init.outputs.is_beta != 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
